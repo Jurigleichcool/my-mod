@@ -80,7 +80,7 @@ public class DawnPay implements ClientModInitializer {
             if (mc.level != null && mc.player != null && mc.player.tickCount % 20 == 0) readScoreboard(mc);
             if (aucActive && System.currentTimeMillis() >= aucEnd) finishAuction();
             while (ahKey.consumeClick()) if (mc.player != null) mc.player.connection.sendCommand("ah");
-            while (menuKey.consumeClick()) if (mc.player != null && mc.screen == null) mc.setScreen(new MenuScreen());
+            while (menuKey.consumeClick()) if (mc.player != null && mc.gui.screen() == null) mc.gui.setScreen(new MenuScreen());
         });
 
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, ctx) -> {
@@ -89,7 +89,7 @@ public class DawnPay implements ClientModInitializer {
                     .then(ClientCommands.argument("name", StringArgumentType.word())
                         .executes(c -> { onPay(StringArgumentType.getString(c, "name"), Math.max(150_000_000L, minAnim)); return 1; })))
                 .then(ClientCommands.literal("menu")
-                    .executes(c -> { Minecraft.getInstance().execute(() -> Minecraft.getInstance().setScreen(new MenuScreen())); return 1; }))
+                    .executes(c -> { Minecraft.getInstance().execute(() -> Minecraft.getInstance().gui.setScreen(new MenuScreen())); return 1; }))
                 .then(ClientCommands.literal("min")
                     .executes(c -> fb(c, "Animation ab " + fmt(minAnim)))
                     .then(ClientCommands.argument("betrag", StringArgumentType.word())
