@@ -1,0 +1,10 @@
+{
+  "schemaVersion": 1,
+  "id": "dawnpay",
+  "version": "${version}",
+  "name": "DawnPay",
+  "description": "Tagesgewinn-HUD, Pay-Alerts und Santa-Animation für Donut SMP",
+  "environment": "client",
+  "entrypoints": { "client": ["de.dawnpay.DawnPay"] },
+  "depends": { "fabricloader": ">=0.19.3", "minecraft": "26.2.*", "java": ">=25", "fabric-api": "*" }
+}
