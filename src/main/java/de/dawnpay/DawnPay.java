@@ -259,10 +259,7 @@ public class DawnPay implements ClientModInitializer {
                 btns.add(new Btn(x, y, bw, 18, () -> "Start 5 min", () -> startAuction(5)));
                 btns.add(new Btn(x + bw + 4, y, bw, 18, () -> "Start 10 min", () -> startAuction(10)));
                 btns.add(new Btn(x + 2 * (bw + 4), y, bw, 18, () -> "Start 30 min", () -> startAuction(30)));
-                int hw = (cw - 4) / 2;
-                btns.add(new Btn(x, y + 22, hw, 18, () -> "End auction", () -> { if (aucActive) finishAuction(); else aucDone = false; }));
-                btns.add(new Btn(x + hw + 4, y + 22, hw, 18, () -> "Open /ah",
-                    () -> { Minecraft m = Minecraft.getInstance(); if (m.player != null) { onClose(); m.player.connection.sendCommand("ah"); } }));
+                btns.add(new Btn(x, y + 22, cw, 18, () -> "End auction", () -> { if (aucActive) finishAuction(); else aucDone = false; }));
             } else if (tab == 1) {
                 btns.add(new Btn(x, y, cw, 18, () -> "Reset today's start balance", () -> { if (current >= 0) { baseline = current; baselineDate = LocalDate.now().toString(); save(); } }));
             } else if (tab == 2) {
@@ -429,7 +426,7 @@ public class DawnPay implements ClientModInitializer {
     // ===== 3D figure made of textured boxes (skin "Christmas Duck"), waves a sign =====
     static final class Part {
         final int ox, oy, oz, w, h, d;
-        boolean wave;                                 // moves with the waving arm
+        int group;                                    // 0 = fixed, 1 = upper arm, 2 = forearm + sign post (bends at the elbow)
         final int[][] front, back, left, right;      // [row][column] as ARGB, 0 = transparent
         Part(int ox, int oy, int oz, int w, int h, int d) {
             this.ox = ox; this.oy = oy; this.oz = oz; this.w = w; this.h = h; this.d = d;
@@ -489,7 +486,7 @@ public class DawnPay implements ClientModInitializer {
 
     static final List<Part> MODEL = loadModel();
 
-    static Part wavy(Part p) { p.wave = true; return p; }
+    static Part grp(Part p, int group) { p.group = group; return p; }
 
     static List<Part> loadModel() {
         try {
@@ -500,9 +497,10 @@ public class DawnPay implements ClientModInitializer {
             l.add(skinPart(img, 0, 20, -2, 4, 12, 4, 16, 48, 0, 48, false));            // left leg
             l.add(skinPart(img, -7, 8, -2, 3, 12, 4, 40, 16, 40, 32, false));           // right arm (hanging)
             l.add(skinPart(img, -4, 8, -2, 8, 12, 4, 16, 16, 16, 32, false));           // body
-            l.add(wavy(skinPart(img, 4, -2, -2, 3, 12, 4, 32, 48, 48, 48, true)));      // left arm (raised)
+            l.add(grp(skinRows(img, 4, 4, -2, 3, 12, 4, 32, 48, 48, 48, true, 6, 6), 1));   // raised arm: upper part (shoulder to elbow)
+            l.add(grp(skinRows(img, 4, -2, -2, 3, 12, 4, 32, 48, 48, 48, true, 0, 6), 2));  // raised arm: forearm + hand
             l.add(skinPart(img, -4, 0, -4, 8, 8, 8, 0, 0, 32, 0, false));               // head + hat
-            l.add(wavy(solidPart(5, -7, -1, 2, 5, 2, 0x7A5C33)));                       // sign post
+            l.add(grp(solidPart(5, -7, -1, 2, 5, 2, 0x7A5C33), 2));                     // sign post
             return l;
         } catch (Throwable e) {
             return fallbackModel();
@@ -515,10 +513,11 @@ public class DawnPay implements ClientModInitializer {
         l.add(solidPart(0, 20, -2, 4, 12, 4, 0xD8341A));
         l.add(solidPart(-7, 8, -2, 3, 12, 4, 0xE04020));
         l.add(solidPart(-4, 8, -2, 8, 12, 4, 0xE04020));
-        l.add(wavy(solidPart(4, -2, -2, 3, 12, 4, 0xE04020)));
+        l.add(grp(solidPart(4, 4, -2, 3, 6, 4, 0xE04020), 1));
+        l.add(grp(solidPart(4, -2, -2, 3, 6, 4, 0xE04020), 2));
         l.add(solidPart(-4, 0, -4, 8, 8, 8, 0xF0C8A0));
         l.add(solidPart(-4, -3, -4, 8, 3, 8, 0xD8341A));
-        l.add(wavy(solidPart(5, -7, -1, 2, 5, 2, 0x7A5C33)));
+        l.add(grp(solidPart(5, -7, -1, 2, 5, 2, 0x7A5C33), 2));
         return l;
     }
 
@@ -533,9 +532,15 @@ public class DawnPay implements ClientModInitializer {
 
     static Part skinPart(BufferedImage img, int ox, int oy, int oz, int w, int h, int d,
                          int bu, int bv, int ou, int ov, boolean flip) {
-        Part p = new Part(ox, oy, oz, w, h, d);
-        for (int j = 0; j < h; j++) {
-            int jj = flip ? h - 1 - j : j;
+        return skinRows(img, ox, oy, oz, w, h, d, bu, bv, ou, ov, flip, 0, h);
+    }
+
+    /** A box made from rows j0 .. j0+jn-1 of a body part that is hTotal rows tall. */
+    static Part skinRows(BufferedImage img, int ox, int oy, int oz, int w, int hTotal, int d,
+                         int bu, int bv, int ou, int ov, boolean flip, int j0, int jn) {
+        Part p = new Part(ox, oy, oz, w, jn, d);
+        for (int j = 0; j < jn; j++) {
+            int jj = flip ? hTotal - 1 - (j0 + j) : j0 + j;
             for (int i = 0; i < w; i++) {
                 p.front[j][i] = tex(img, bu, bv, ou, ov, w, d, 0, i, jj, 0);
                 p.back[j][i] = tex(img, bu, bv, ou, ov, w, d, 1, i, jj, 0);
@@ -574,13 +579,21 @@ public class DawnPay implements ClientModInitializer {
         return -(p.ox + p.w / 2.0) * sa + (p.oz + p.d / 2.0) * ca;
     }
 
-    static void drawFigure(GuiGraphicsExtractor g, float cx, float feetY, double ang, int S, double wave) {
+    static void pushGroup(GuiGraphicsExtractor g, int group, float spx, float spy, float epx, float epy, double phi1, double phi2) {
+        var m = g.pose();
+        m.pushMatrix();
+        if (group >= 1) { m.translate(spx, spy); m.rotate((float) phi1); m.translate(-spx, -spy); }   // swing at the shoulder
+        if (group == 2) { m.translate(epx, epy); m.rotate((float) phi2); m.translate(-epx, -epy); }   // bend at the elbow
+    }
+
+    static void drawFigure(GuiGraphicsExtractor g, float cx, float feetY, double ang, float S, double phi1, double phi2, Runnable sign) {
         double ca = Math.cos(ang), sa = Math.sin(ang);
+        float spx = (float) (cx + 5.5 * ca * S), spy = feetY + (10 - 32) * S;     // shoulder
+        float epx = spx, epy = feetY + (4 - 32) * S;                                // elbow
         List<Part> order = new ArrayList<>(MODEL);
-        order.sort((a, b) -> Double.compare(depthOf(b, sa, ca), depthOf(a, sa, ca)));   // back to front
+        order.sort((a, b) -> Double.compare(depthOf(b, sa, ca), depthOf(a, sa, ca)));   // back to front (stable)
         for (Part p : order) {
-            double wx = p.wave ? wave * 1.6 : 0, wy = p.wave ? -Math.abs(wave) * 0.8 : 0;
-            double bx = p.ox + wx, by = p.oy + wy;
+            pushGroup(g, p.group, spx, spy, epx, epy, phi1, phi2);
             // vertical faces stay rectangles when turning -> clean edges, no gaps
             boolean frontVisible = ca > 0;
             int[][] face = frontVisible ? p.front : p.back;
@@ -588,27 +601,54 @@ public class DawnPay implements ClientModInitializer {
             for (int j = 0; j < p.h; j++) for (int i = 0; i < p.w; i++) {
                 int c = face[j][i];
                 if ((c >>> 24) < 128) continue;
-                int x1 = (int) Math.round(cx + ((bx + i) * ca + z * sa) * S);
-                int x2 = (int) Math.round(cx + ((bx + i + 1) * ca + z * sa) * S);
-                int y1 = (int) Math.round(feetY + (by + j - 32) * S);
-                int y2 = (int) Math.round(feetY + (by + j + 1 - 32) * S);
+                int x1 = (int) Math.round(cx + ((p.ox + i) * ca + z * sa) * S);
+                int x2 = (int) Math.round(cx + ((p.ox + i + 1) * ca + z * sa) * S);
+                int y1 = (int) Math.round(feetY + (p.oy + j - 32) * S);
+                int y2 = (int) Math.round(feetY + (p.oy + j + 1 - 32) * S);
                 g.fill(Math.min(x1, x2), y1, Math.max(x1, x2), y2, shade(c, 1.0f));
             }
             if (Math.abs(sa) > 0.02) {
                 boolean xMax = sa > 0;
                 int[][] side = xMax ? p.left : p.right;
-                double x = xMax ? bx + p.w : bx;
+                double x = xMax ? p.ox + p.w : p.ox;
                 for (int j = 0; j < p.h; j++) for (int k = 0; k < p.d; k++) {
                     int c = side[j][k];
                     if ((c >>> 24) < 128) continue;
                     int x1 = (int) Math.round(cx + (x * ca + (p.oz + k) * sa) * S);
                     int x2 = (int) Math.round(cx + (x * ca + (p.oz + k + 1) * sa) * S);
-                    int y1 = (int) Math.round(feetY + (by + j - 32) * S);
-                    int y2 = (int) Math.round(feetY + (by + j + 1 - 32) * S);
+                    int y1 = (int) Math.round(feetY + (p.oy + j - 32) * S);
+                    int y2 = (int) Math.round(feetY + (p.oy + j + 1 - 32) * S);
                     g.fill(Math.min(x1, x2), y1, Math.max(x1, x2), y2, shade(c, 0.78f));
                 }
             }
+            if (p.group == 1) {                                  // sleeve patch so the elbow bend has no gap
+                int c = face[0][p.w / 2];
+                if ((c >>> 24) >= 128) g.fill((int) (epx - 1.5f * S), (int) (epy - S), (int) (epx + 1.5f * S), (int) (epy + S), shade(c, 1.0f));
+            }
+            g.pose().popMatrix();
         }
+        if (sign != null) {                                       // the sign bends with the forearm
+            pushGroup(g, 2, spx, spy, epx, epy, phi1, phi2);
+            sign.run();
+            g.pose().popMatrix();
+        }
+    }
+
+    /** Standing oak sign. Drawn at the top of the sign post. */
+    static void drawSign(GuiGraphicsExtractor g, Font font, float cx, float feetY, double ang, float S) {
+        String name = animName, amt = fmt(animAmount);
+        int sw = Math.max(84, Math.max(font.width(name), font.width(amt)) + 16);
+        int sh = Math.max(40, sw / 2);
+        int sx = (int) (cx + 6 * Math.cos(ang) * S) - sw / 2;
+        int sy = (int) (feetY + (-7 - 32) * S) - sh;
+        g.fill(sx + 2, sy + 3, sx + sw + 4, sy + sh + 3, 0x55000000);           // shadow
+        g.fill(sx - 2, sy - 2, sx + sw + 2, sy + sh + 2, 0xFF5E4527);           // dark oak outline
+        g.fill(sx, sy, sx + sw, sy + sh, 0xFFB8945F);                           // oak planks
+        for (int ly = sy + sh / 4; ly < sy + sh - 2; ly += sh / 4) g.fill(sx, ly, sx + sw, ly + 1, 0x30000000);   // plank lines
+        g.fill(sx, sy, sx + sw, sy + 1, 0x40FFFFFF);                            // light top edge
+        g.fill(sx, sy + sh - 2, sx + sw, sy + sh, 0xFFA07C4C);                  // darker bottom edge
+        g.text(font, name, sx + (sw - font.width(name)) / 2, sy + sh / 2 - 10, 0xFF000000, false);
+        g.text(font, amt, sx + (sw - font.width(amt)) / 2, sy + sh / 2 + 2, 0xFF000000, false);
     }
 
     static void drawAnimation(GuiGraphicsExtractor g, Font font, int w, int h, long t) {
@@ -623,27 +663,13 @@ public class DawnPay implements ClientModInitializer {
             g.fill((int) sx, (int) sy, (int) sx + 2, (int) sy + 2, ((int) (150 * k) << 24) | 0xFFFFFF);
         }
 
-        final int S = 3;                                   // pixels per skin pixel
-        float cx = w / 2f, feetY = 178 - (1 - ease) * 260f;   // slides down from the top
-        double ang = Math.sin(t / 900.0) * 0.3;
-        double wave = Math.sin(t / 140.0);                 // waving
-        drawFigure(g, cx, feetY, ang, S, wave);
-
-        // Oak sign on the post
-        double wx = wave * 1.6, wy = -Math.abs(wave) * 0.8;
-        String name = animName, amt = fmt(animAmount);
-        int sw = Math.max(84, Math.max(font.width(name), font.width(amt)) + 16);
-        int sh = Math.max(40, sw / 2);
-        int sx = (int) (cx + (6 + wx) * Math.cos(ang) * S) - sw / 2;
-        int sy = (int) (feetY + (-7 + wy - 32) * S) - sh;
-        g.fill(sx + 2, sy + 3, sx + sw + 4, sy + sh + 3, 0x55000000);           // shadow
-        g.fill(sx - 2, sy - 2, sx + sw + 2, sy + sh + 2, 0xFF5E4527);           // dark oak outline
-        g.fill(sx, sy, sx + sw, sy + sh, 0xFFB8945F);                           // oak planks
-        for (int ly = sy + sh / 4; ly < sy + sh - 2; ly += sh / 4) g.fill(sx, ly, sx + sw, ly + 1, 0x30000000);   // plank lines
-        g.fill(sx, sy, sx + sw, sy + 1, 0x40FFFFFF);                            // light top edge
-        g.fill(sx, sy + sh - 2, sx + sw, sy + sh, 0xFFA07C4C);                  // darker bottom edge
-        g.text(font, name, sx + (sw - font.width(name)) / 2, sy + sh / 2 - 10, 0xFF000000, false);
-        g.text(font, amt, sx + (sw - font.width(amt)) / 2, sy + sh / 2 + 2, 0xFF000000, false);
+        final float S = 2.5f;                                // size of one skin pixel on screen (smaller = smaller figure)
+        final float cx = w / 2f, feetY = 162 - (1 - ease) * 240f;   // slides down from the top
+        final double ang = Math.sin(t / 900.0) * 0.3;
+        double wv = t / 260.0;
+        double phi1 = Math.sin(wv) * 0.12;                   // arm swings a little at the shoulder
+        double phi2 = Math.sin(wv + 0.9) * 0.5;              // forearm waves at the elbow
+        drawFigure(g, cx, feetY, ang, S, phi1, phi2, () -> drawSign(g, font, cx, feetY, ang, S));
     }
 
     // ===== Helpers =====
