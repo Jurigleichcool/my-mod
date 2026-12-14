@@ -92,9 +92,9 @@ public class DawnPay implements ClientModInitializer {
             if (aucActive && System.currentTimeMillis() >= aucEnd) finishAuction();
             while (ahKey.consumeClick()) if (mc.player != null) mc.player.connection.sendCommand("ah");
             while (menuKey.consumeClick()) if (mc.player != null && mc.gui.screen() == null) openMenuTab = 0;
-            if (openMenuTab >= 0 && mc.player != null && mc.gui.screen() == null) {
+            if (openMenuTab != -1 && mc.player != null && mc.gui.screen() == null) {
                 int tab = openMenuTab; openMenuTab = -1;
-                mc.gui.setScreen(new MenuScreen(tab));
+                mc.gui.setScreen(tab == -2 ? new HudEditScreen() : new MenuScreen(tab));
             }
         });
 
@@ -104,6 +104,7 @@ public class DawnPay implements ClientModInitializer {
                     .then(ClientCommands.argument("name", StringArgumentType.word())
                         .executes(c -> { testAnimation(StringArgumentType.getString(c, "name")); return 1; })))
                 .then(ClientCommands.literal("menu").executes(c -> { openMenuTab = 0; return 1; }))
+                .then(ClientCommands.literal("hud").executes(c -> { openMenuTab = -2; return 1; }))
                 .then(ClientCommands.literal("min")
                     .executes(c -> fb(c, "Animation for payments of at least " + fmt(minAnim)))
                     .then(ClientCommands.argument("amount", StringArgumentType.word())
@@ -245,9 +246,9 @@ public class DawnPay implements ClientModInitializer {
 
         void build() {
             btns.clear();
-            String[] names = {"Auctions", "Profit", "Win Streak", "Settings"};
-            int tw = (PW - 20 - 12) / 4;
-            for (int i = 0; i < 4; i++) {
+            String[] names = {"Auctions", "Profit", "Streak", "HUD", "Settings"};
+            int tw = (PW - 20 - 16) / 5;
+            for (int i = 0; i < 5; i++) {
                 final int idx = i;
                 Btn b = new Btn(px + 10 + i * (tw + 4), py + 26, tw, 18, () -> names[idx], () -> { tab = idx; build(); });
                 b.active = i == tab;
@@ -266,6 +267,12 @@ public class DawnPay implements ClientModInitializer {
                 int hw = (cw - 4) / 2;
                 btns.add(new Btn(x, y, hw, 18, () -> "+1 Win", () -> { winstreak++; bestStreak = Math.max(bestStreak, winstreak); save(); }));
                 btns.add(new Btn(x + hw + 4, y, hw, 18, () -> "Destroy streak", () -> { winstreak = 0; save(); }));
+            } else if (tab == 3) {
+                btns.add(new Btn(x, y, cw, 18, () -> "Move windows (drag them)", () -> Minecraft.getInstance().gui.setScreen(new HudEditScreen())));
+                for (int i = 0; i < 3; i++) {
+                    final int id = i;
+                    btns.add(new Btn(x, y + 22 * (i + 1), cw, 18, () -> W_NAMES[id] + " window: " + stateName(id), () -> cycleWidget(id)));
+                }
             } else {
                 btns.add(new Btn(x, y, cw, 18, () -> "Animation from: " + fmt(minAnim), () -> {
                     long next = PRESETS[0];
@@ -352,11 +359,16 @@ public class DawnPay implements ClientModInitializer {
                 line(g, "Best streak: " + bestStreak, tx, ty, 0xFFFFFFFF); ty += 16;
                 line(g, "/winstreak  - add a win", tx, ty, 0xFFB8C7BC); ty += 11;
                 line(g, "/winstreak destroy  - reset the streak", tx, ty, 0xFFB8C7BC);
+            } else if (tab == 3) {
+                ty = py + 142;
+                line(g, "Each window has its own design: Christmas, Halloween or Summer.", tx, ty, 0xFFFFFFFF); ty += 11;
+                line(g, "Click a window button to switch design; after the last one it hides.", tx, ty, 0xFFB8C7BC); ty += 11;
+                line(g, "Open the editor with the first button or /dawnpay hud.", tx, ty, 0xFFB8C7BC);
             } else {
                 line(g, "Payment animation for every payment of at least " + fmt(minAnim), tx, ty, 0xFFFFFFFF); ty += 11;
                 line(g, "Change it here or with /dawnpay min <amount>", tx, ty, 0xFFB8C7BC); ty += 16;
                 line(g, "Keys: M = menu, K = /ah   (change in Controls)", tx, ty, 0xFFB8C7BC); ty += 11;
-                line(g, "Commands: /auctions, /winstreak, /dawnpay test <name>", tx, ty, 0xFFB8C7BC);
+                line(g, "Commands: /auctions, /winstreak, /dawnpay hud | test | min", tx, ty, 0xFFB8C7BC);
             }
         }
 
@@ -366,6 +378,316 @@ public class DawnPay implements ClientModInitializer {
             for (Btn b : new ArrayList<>(btns)) if (b.hit(event.x(), event.y())) { b.action.run(); return true; }
             return super.mouseClicked(event, doubled);
         }
+    }
+
+    // ===== HUD windows: draggable, each with its own seasonal design =====
+    static final int W_STREAK = 0, W_PROFIT = 1, W_AUCTION = 2;
+    static final String[] W_NAMES = {"Win Streak", "Profit", "Auction"};
+    static final String[] THEMES = {"Christmas", "Halloween", "Summer"};
+    static final int[] wx = {6, 6, 6}, wy = {6, 76, 146}, wth = {0, 0, 0};
+    static final boolean[] wshow = {true, true, true};
+    // colours per design: title, text, good, bad, dim, big number
+    static final int[][] PAL = {
+        {0xFFFFD34D, 0xFFFFFFFF, 0xFF7CFF8A, 0xFFFF7A7A, 0xFFB8D8C0, 0xFFFFFFFF},   // Christmas
+        {0xFFFF9A2E, 0xFFEADCF5, 0xFFA6F27A, 0xFFFF6B6B, 0xFFA08BBF, 0xFFFF8A1F},   // Halloween
+        {0xFF083050, 0xFF0B3A5B, 0xFF0A7A2A, 0xFFB3202A, 0xFF2A6C94, 0xFFE2561B}};  // Summer
+
+    static final String[] PUMPKIN = {"....GG....", "..OOGGOO..", ".OOOOOOOO.", "OOKOOOOKOO", "OOOOKKOOOO", "OOKOOOOKOO", "OOOKKKKOOO", ".OOOOOOOO.", "..OOOOOO.."};
+    static final String[] BAT_UP = {"X.....X", "XX.X.XX", ".XXXXX."};
+    static final String[] BAT_DOWN = {"..XXX..", ".XXXXX.", "X.X.X.X"};
+    static final String[] SUN = {"....R....", ".R.YYY.R.", "..YYYYY..", ".YYYYYYY.", "RYYYYYYYR", ".YYYYYYY.", "..YYYYY..", ".R.YYY.R.", "....R...."};
+    static final String[] BOAT = {"...W...", "..WW...", ".WWW...", "WWWW...", "...B...", "BBBBBBB", ".BBBBB."};
+
+    record Line(String text, int kind) {}                 // kind: 0 normal, 1 good, 2 bad, 3 dim
+    record Content(String title, String big, List<Line> lines) {}
+
+    static int seasonTheme() {
+        int m = LocalDate.now().getMonthValue();
+        return m == 10 ? 1 : (m >= 5 && m <= 8) ? 2 : 0;
+    }
+
+    static String signed(long v) { return (v >= 0 ? "+" : "-") + fmt(Math.abs(v)); }
+    static String trunc(String s, int n) { return s.length() <= n ? s : s.substring(0, n - 2) + ".."; }
+
+    static String stateName(int id) { return wshow[id] ? THEMES[wth[id]] : "Hidden"; }
+
+    static void cycleWidget(int id) {
+        if (!wshow[id]) { wshow[id] = true; wth[id] = 0; }
+        else if (wth[id] < THEMES.length - 1) wth[id]++;
+        else wshow[id] = false;
+        save();
+    }
+
+    static Content content(int id, boolean sample) {
+        long now = System.currentTimeMillis();
+        List<Line> l = new ArrayList<>();
+        if (id == W_STREAK) {
+            l.add(new Line("Best: " + bestStreak, 3));
+            return new Content("Win Streak", String.valueOf(winstreak), l);
+        }
+        if (id == W_PROFIT) {
+            long diff = (current >= 0 && baseline >= 0) ? current - baseline : 0;
+            l.add(new Line("Today: " + signed(diff), diff >= 0 ? 1 : 2));
+            if (sessionBase >= 0 && current >= 0) {
+                long sd = current - sessionBase;
+                l.add(new Line("Session: " + signed(sd), sd >= 0 ? 1 : 2));
+                if (now - sessionStart >= 60_000) {
+                    double hours = (now - sessionStart) / 3_600_000.0;
+                    l.add(new Line(signed(Math.round(sd / hours)) + " / hour", 3));
+                } else l.add(new Line("-- / hour", 3));
+            } else l.add(new Line("Waiting for balance...", 3));
+            return new Content("Profit", null, l);
+        }
+        if (aucActive) {
+            String bn = null; long ba = 0;
+            for (var e : bids.entrySet()) if (e.getValue() > ba) { bn = e.getKey(); ba = e.getValue(); }
+            l.add(new Line(trunc(aucItem, 22), 0));
+            l.add(bn == null ? new Line("No bids yet", 3) : new Line("Top: " + fmt(ba) + " (" + trunc(bn, 10) + ")", 1));
+            l.add(new Line("Time left: " + mmss(aucEnd - now), 0));
+            return new Content("Auction", null, l);
+        }
+        if (aucDone) {
+            if (now - aucDoneAt > 180_000) aucDone = false;
+            else {
+                l.add(new Line(trunc(aucItem, 22), 0));
+                l.add(aucWinner == null ? new Line("No bids", 3) : new Line(trunc(aucWinner, 12) + " won " + fmt(aucWinAmount), 1));
+                return new Content("Auction over", null, l);
+            }
+        }
+        if (sample) {
+            l.add(new Line("Diamond Sword", 0));
+            l.add(new Line("Top: $2.50M (Steve)", 1));
+            l.add(new Line("Time left: 4:32", 0));
+            return new Content("Auction", null, l);
+        }
+        return null;
+    }
+
+    static int[] measure(Font font, Content c) {
+        int w = Math.max(112, font.width(c.title()) + 44);
+        if (c.big() != null) w = Math.max(w, font.width(c.big()) * 2 + 28);
+        for (Line ln : c.lines()) w = Math.max(w, font.width(ln.text()) + 22);
+        int h = 18 + (c.big() != null ? 20 : 0) + c.lines().size() * 11 + 15;
+        return new int[]{w, h};
+    }
+
+    static void clampWidget(int id, int w, int h, int sw, int sh) {
+        wx[id] = Math.max(0, Math.min(wx[id], sw - w));
+        wy[id] = Math.max(0, Math.min(wy[id], sh - h));
+    }
+
+    static int lerpC(int a, int b, float t) {
+        int r = (int) (((a >> 16) & 255) * (1 - t) + ((b >> 16) & 255) * t);
+        int gg = (int) (((a >> 8) & 255) * (1 - t) + ((b >> 8) & 255) * t);
+        int bl = (int) ((a & 255) * (1 - t) + (b & 255) * t);
+        return 0xFF000000 | (r << 16) | (gg << 8) | bl;
+    }
+
+    static void fillV(GuiGraphicsExtractor g, int x, int y, int w, int h, int c1, int c2) {
+        int n = Math.max(2, Math.min(10, h / 3));
+        for (int i = 0; i < n; i++) g.fill(x, y + h * i / n, x + w, y + h * (i + 1) / n, lerpC(c1, c2, i / (float) (n - 1)));
+    }
+
+    static void sprite(GuiGraphicsExtractor g, int x, int y, String[] rows, String keys, int[] cols) {
+        for (int j = 0; j < rows.length; j++) for (int i = 0; i < rows[j].length(); i++) {
+            int k = keys.indexOf(rows[j].charAt(i));
+            if (k >= 0) g.fill(x + i, y + j, x + i + 1, y + j + 1, cols[k]);
+        }
+    }
+
+    static void bgChristmas(GuiGraphicsExtractor g, int x, int y, int w, int h, long now) {
+        g.fill(x - 2, y - 2, x + w + 2, y + h + 2, 0xFFFFFFFF);                      // candy-cane border
+        for (int i = x - 2, k = 0; i < x + w + 2; i += 5, k++) if ((k & 1) == 0) {
+            int e = Math.min(i + 5, x + w + 2);
+            g.fill(i, y - 2, e, y, 0xFFC62832); g.fill(i, y + h, e, y + h + 2, 0xFFC62832);
+        }
+        for (int j = y - 2, k = 0; j < y + h + 2; j += 5, k++) if ((k & 1) == 0) {
+            int e = Math.min(j + 5, y + h + 2);
+            g.fill(x - 2, j, x, e, 0xFFC62832); g.fill(x + w, j, x + w + 2, e, 0xFFC62832);
+        }
+        fillV(g, x, y, w, h, 0xFF184D2E, 0xFF0C2E1B);
+        g.fill(x, y, x + w, y + 2, 0xFFFFFFFF);                                       // snow on top
+        for (int i = x + 2, k = 0; i < x + w - 4; i += 7, k++) g.fill(i, y + 2, i + 4, y + 3 + (k * 5) % 3, 0xFFFFFFFF);
+        for (int k = 0; k < 9; k++) {                                                 // falling snow
+            int sx = x + 3 + (k * 37) % Math.max(1, w - 6);
+            int sy = y + 16 + (int) (((now / 45) + k * 23) % Math.max(1, h - 30));
+            g.fill(sx, sy, sx + 1, sy + 1, 0xAAFFFFFF);
+        }
+        int gy = y + h - 7;                                                           // snowy ground
+        g.fill(x, gy, x + w, y + h, 0xFFEFF6FF);
+        for (int i = x + 3; i < x + w - 3; i += 9) g.fill(i, gy - 1, i + 4, gy, 0xFFEFF6FF);
+        int gx = x + 7;                                                               // gift
+        g.fill(gx, gy - 6, gx + 7, gy, 0xFFC62832);
+        g.fill(gx + 3, gy - 6, gx + 4, gy, 0xFFFFD34D);
+        g.fill(gx, gy - 4, gx + 7, gy - 3, 0xFFFFD34D);
+        g.fill(gx + 1, gy - 8, gx + 3, gy - 6, 0xFFFFD34D); g.fill(gx + 4, gy - 8, gx + 6, gy - 6, 0xFFFFD34D);
+        int tx = x + w - 15, t0 = gy - 10;                                            // tree
+        boolean blink = ((now / 500) & 1) == 0;
+        g.fill(tx + 3, t0 - 1, tx + 4, t0, 0xFFFFE04D);
+        g.fill(tx + 2, t0, tx + 5, t0 + 2, 0xFF2E9B4E);
+        g.fill(tx + 1, t0 + 2, tx + 6, t0 + 4, 0xFF2E9B4E);
+        g.fill(tx, t0 + 4, tx + 7, t0 + 7, 0xFF2E9B4E);
+        g.fill(tx + 3, t0 + 7, tx + 4, gy, 0xFF6B4A24);
+        g.fill(tx + 2, t0 + 5, tx + 3, t0 + 6, blink ? 0xFFFF4040 : 0xFFFFE04D);
+        g.fill(tx + 5, t0 + 4, tx + 6, t0 + 5, blink ? 0xFFFFE04D : 0xFFFF4040);
+    }
+
+    static void bgHalloween(GuiGraphicsExtractor g, int x, int y, int w, int h, long now) {
+        int edge = ((now / 600) & 1) == 0 ? 0xFFFF7A1A : 0xFFE0620F;
+        g.fill(x - 2, y - 2, x + w + 2, y + h + 2, edge);
+        g.fill(x - 1, y - 1, x + w + 1, y + h + 1, 0xFF3A1A5C);
+        fillV(g, x, y, w, h, 0xFF21113A, 0xFF0E0719);
+        for (int k = 0; k < 6; k++) if (((now / 500) + k) % 3 != 0) {                 // twinkling stars
+            int sx = x + 14 + (k * 41) % Math.max(1, w - 28), sy = y + 17 + (k * 13) % Math.max(1, h - 34);
+            g.fill(sx, sy, sx + 1, sy + 1, 0x99FFE9A8);
+        }
+        int web = 0x55FFFFFF;                                                         // cobweb
+        for (int i = 0; i < 15; i++) {
+            g.fill(x + i, y, x + i + 1, y + 1, web);
+            g.fill(x, y + i, x + 1, y + i + 1, web);
+            g.fill(x + i, y + i, x + i + 1, y + i + 1, web);
+        }
+        for (int r = 5; r <= 14; r += 4) for (int i = 0; i <= r; i++) g.fill(x + r - i, y + i, x + r - i + 1, y + i + 1, web);
+        sprite(g, x + w - 14, y + 3, PUMPKIN, "GOK", new int[]{0xFF3FA34D, 0xFFFF8A1F, 0xFF1A0A00});
+        int gy = y + h - 7;                                                           // graveyard
+        g.fill(x, gy, x + w, y + h, 0xFF07030D);
+        for (int sx : new int[]{x + 8, x + 20}) {
+            g.fill(sx, gy - 5, sx + 6, gy, 0xFF77728C);
+            g.fill(sx + 1, gy - 6, sx + 5, gy - 5, 0xFF77728C);
+            g.fill(sx + 2, gy - 4, sx + 4, gy - 3, 0xFF4B4760);
+        }
+        int bx = x + 4 + (int) ((now / 45) % Math.max(1, w - 18));                    // flying bat
+        int by = y + h - 20 + (int) Math.round(Math.sin(now / 280.0) * 3);
+        sprite(g, bx, by, ((now / 220) & 1) == 0 ? BAT_UP : BAT_DOWN, "X", new int[]{0xFFB49AD8});
+    }
+
+    static void bgSummer(GuiGraphicsExtractor g, int x, int y, int w, int h, long now) {
+        g.fill(x - 2, y - 2, x + w + 2, y + h + 2, 0xFFF5C25A);
+        g.fill(x - 1, y - 1, x + w + 1, y + h + 1, 0xFFFFF1C2);
+        fillV(g, x, y, w, h, 0xFF3DAEEA, 0xFF9BE0FA);
+        boolean rays = ((now / 450) & 1) == 0;                                        // sun
+        sprite(g, x + w - 14, y + 3, SUN, rays ? "YR" : "Y", new int[]{0xFFFFD83A, 0xFFFFEE9A});
+        int cx = x + 6 + (int) ((now / 110) % Math.max(1, w - 30));                   // cloud
+        g.fill(cx + 3, y + 3, cx + 10, y + 5, 0xDDFFFFFF);
+        g.fill(cx, y + 5, cx + 13, y + 7, 0xDDFFFFFF);
+        int sea = y + h - 9;                                                          // sea + sand
+        g.fill(x, sea, x + w, y + h - 4, 0xFF2E86C8);
+        for (int i = x - 6 + (int) ((now / 150) % 6); i < x + w; i += 6) {
+            int a = Math.max(i, x), b = Math.min(i + 3, x + w);
+            if (b > a) g.fill(a, sea, b, sea + 1, 0xCCFFFFFF);
+        }
+        g.fill(x, y + h - 4, x + w, y + h, 0xFFF3D69B);
+        for (int i = x + 5; i < x + w - 3; i += 11) g.fill(i, y + h - 2, i + 1, y + h - 1, 0xFFD9B574);
+        int bx = x + 4 + (int) ((now / 130) % Math.max(1, w - 18));                   // sailing boat
+        sprite(g, bx, sea - 6, BOAT, "WB", new int[]{0xFFFFFFFF, 0xFFB5522E});
+    }
+
+    static void drawPanel(GuiGraphicsExtractor g, Font font, int id, int x, int y, Content c, int w, int h, long now) {
+        int th = wth[id];
+        if (th == 0) bgChristmas(g, x, y, w, h, now);
+        else if (th == 1) bgHalloween(g, x, y, w, h, now);
+        else bgSummer(g, x, y, w, h, now);
+        int[] pal = PAL[th];
+        boolean sh = th != 2;
+        int tw = font.width(c.title());
+        g.text(font, c.title(), x + (w - tw) / 2, y + 4, pal[0], sh);
+        g.fill(x + 16, y + 14, x + w - 16, y + 15, (pal[0] & 0xFFFFFF) | 0x66000000);
+        int ty = y + 18;
+        if (c.big() != null) {
+            var m = g.pose();
+            m.pushMatrix();
+            m.translate(x + (w - font.width(c.big()) * 2f) / 2f, (float) ty);
+            m.scale(2f, 2f);
+            g.text(font, c.big(), 0, 0, pal[5], sh);
+            m.popMatrix();
+            ty += 20;
+        }
+        for (Line ln : c.lines()) {
+            int col = switch (ln.kind()) { case 1 -> pal[2]; case 2 -> pal[3]; case 3 -> pal[4]; default -> pal[1]; };
+            g.text(font, ln.text(), x + 8, ty, col, sh);
+            ty += 11;
+        }
+    }
+
+    static void drawBtn(GuiGraphicsExtractor g, Font font, Btn b, boolean hover) {
+        int base = b.active ? 0xFF2E8B4E : hover ? 0xFFD93A44 : 0xFFB3202A;
+        g.fill(b.x - 1, b.y - 1, b.x + b.w + 1, b.y + b.h + 1, 0xFF0E2A1A);
+        g.fill(b.x, b.y, b.x + b.w, b.y + b.h, base);
+        g.fill(b.x, b.y, b.x + b.w, b.y + 2, 0xCCFFFFFF);
+        g.fill(b.x, b.y + b.h - 2, b.x + b.w, b.y + b.h, b.active ? 0xFF1F6137 : 0xFF7A1019);
+        String s = b.label.get();
+        g.text(font, s, b.x + (b.w - font.width(s)) / 2, b.y + (b.h - 8) / 2 + 1, 0xFFFFFFFF, true);
+    }
+
+    static void outline(GuiGraphicsExtractor g, int x, int y, int w, int h, int col) {
+        g.fill(x - 1, y - 1, x + w + 1, y, col); g.fill(x - 1, y + h, x + w + 1, y + h + 1, col);
+        g.fill(x - 1, y, x, y + h, col); g.fill(x + w, y, x + w + 1, y + h, col);
+    }
+
+    /** Editor: drag the HUD windows around and pick their design. */
+    static class HudEditScreen extends Screen {
+        int grab = -1, offX, offY;
+        final List<Btn> btns = new ArrayList<>();
+
+        HudEditScreen() { super(Component.literal("DawnPay HUD")); }
+
+        @Override protected void init() {
+            btns.clear();
+            int bw = 124, gap = 4, total = 3 * bw + 2 * gap;
+            int x0 = (this.width - total) / 2, y0 = this.height - 46;
+            for (int i = 0; i < 3; i++) {
+                final int id = i;
+                btns.add(new Btn(x0 + i * (bw + gap), y0, bw, 18, () -> W_NAMES[id] + ": " + stateName(id), () -> cycleWidget(id)));
+            }
+            btns.add(new Btn(this.width / 2 - 40, y0 + 22, 80, 18, () -> "Done", this::onClose));
+        }
+
+        @Override public void extractRenderState(GuiGraphicsExtractor g, int mx, int my, float delta) {
+            super.extractRenderState(g, mx, my, delta);
+            long now = System.currentTimeMillis();
+            if (grab >= 0) { wx[grab] = mx - offX; wy[grab] = my - offY; }
+            for (int id = 0; id < 3; id++) {
+                Content c = content(id, true);
+                int[] sz = measure(font, c);
+                clampWidget(id, sz[0], sz[1], this.width, this.height);
+                int x = wx[id], y = wy[id];
+                drawPanel(g, font, id, x, y, c, sz[0], sz[1], now);
+                if (!wshow[id]) {
+                    g.fill(x - 2, y - 2, x + sz[0] + 2, y + sz[1] + 2, 0xB0000000);
+                    String hd = "Hidden";
+                    g.text(font, hd, x + (sz[0] - font.width(hd)) / 2, y + sz[1] / 2 - 4, 0xFFFFFFFF, true);
+                }
+                boolean hover = mx >= x && mx < x + sz[0] && my >= y && my < y + sz[1];
+                outline(g, x - 2, y - 2, sz[0] + 4, sz[1] + 4, grab == id ? 0xFFFFD34D : hover ? 0xFFFFFFFF : 0x66FFFFFF);
+                g.text(font, W_NAMES[id], x, y + sz[1] + 5, 0xFFFFFFFF, true);
+            }
+            String h1 = "Drag the windows to move them.";
+            String h2 = "Click a button to change a window's design - after the last design it gets hidden.";
+            g.text(font, h1, (this.width - font.width(h1)) / 2, this.height - 74, 0xFFFFFFFF, true);
+            g.text(font, h2, (this.width - font.width(h2)) / 2, this.height - 62, 0xFFB8C7BC, true);
+            for (Btn b : btns) drawBtn(g, font, b, b.hit(mx, my));
+        }
+
+        @Override public boolean mouseClicked(MouseButtonEvent event, boolean doubled) {
+            double mx = event.x(), my = event.y();
+            if (grab >= 0) { grab = -1; save(); return true; }            // second click drops the window
+            for (Btn b : new ArrayList<>(btns)) if (b.hit(mx, my)) { b.action.run(); return true; }
+            for (int id = 2; id >= 0; id--) {
+                int[] sz = measure(font, content(id, true));
+                if (mx >= wx[id] && mx < wx[id] + sz[0] && my >= wy[id] && my < wy[id] + sz[1]) {
+                    grab = id; offX = (int) mx - wx[id]; offY = (int) my - wy[id];
+                    return true;
+                }
+            }
+            return super.mouseClicked(event, doubled);
+        }
+
+        public boolean mouseReleased(MouseButtonEvent event) {            // letting go of the mouse drops the window
+            if (grab >= 0) { grab = -1; save(); return true; }
+            return false;
+        }
+
+        @Override public void onClose() { grab = -1; save(); super.onClose(); }
     }
 
     // ===== HUD =====
@@ -381,27 +703,15 @@ public class DawnPay implements ClientModInitializer {
         int w = g.guiWidth(), h = g.guiHeight();
         Font font = mc.font;
         long now = System.currentTimeMillis();
-        int y = 6;
-
-        if (current >= 0 && baseline >= 0) {
-            long diff = current - baseline;
-            label(g, font, "Today: " + (diff >= 0 ? "+" : "-") + fmt(Math.abs(diff)), 6, y, diff >= 0 ? 0xFF55FF55 : 0xFFFF5555);
-            y += 14;
-        }
-        label(g, font, "Win streak: " + winstreak + "  (best " + bestStreak + ")", 6, y, 0xFFFFD34D); y += 14;
-
-        if (aucActive) {
-            label(g, font, "Auction: " + aucItem, 6, y, 0xFFFFFFFF); y += 12;
-            String top = "No bids yet";
-            String bn = null; long ba = 0;
-            for (var e : bids.entrySet()) if (e.getValue() > ba) { bn = e.getKey(); ba = e.getValue(); }
-            if (bn != null) top = "Top bid: " + fmt(ba) + " (" + bn + ")";
-            label(g, font, top, 6, y, 0xFF9EE37D); y += 12;
-            label(g, font, "Time left: " + mmss(aucEnd - now), 6, y, 0xFFFFAA55); y += 14;
-        } else if (aucDone) {
-            if (now - aucDoneAt > 180_000) aucDone = false;
-            label(g, font, "Auction over: " + aucItem, 6, y, 0xFFFFFFFF); y += 12;
-            label(g, font, aucWinner == null ? "No bids" : "Winner: " + aucWinner + " with " + fmt(aucWinAmount), 6, y, 0xFF9EE37D); y += 14;
+        if (!(mc.gui.screen() instanceof HudEditScreen)) {
+            for (int id = 0; id < 3; id++) {
+                if (!wshow[id]) continue;
+                Content c = content(id, false);
+                if (c == null) continue;
+                int[] sz = measure(font, c);
+                clampWidget(id, sz[0], sz[1], w, h);
+                drawPanel(g, font, id, wx[id], wy[id], c, sz[0], sz[1], now);
+            }
         }
 
         toasts.removeIf(t -> now - t.start > 5000);
@@ -691,6 +1001,7 @@ public class DawnPay implements ClientModInitializer {
     }
 
     static void load() {
+        Arrays.fill(wth, seasonTheme());
         try {
             if (!Files.exists(FILE)) return;
             JsonObject o = JsonParser.parseString(Files.readString(FILE)).getAsJsonObject();
@@ -700,7 +1011,22 @@ public class DawnPay implements ClientModInitializer {
             if (o.has("v") && o.get("v").getAsInt() >= CONFIG_VERSION && o.has("min")) minAnim = o.get("min").getAsLong();
             if (o.has("streak")) winstreak = o.get("streak").getAsInt();
             if (o.has("best")) bestStreak = o.get("best").getAsInt();
+            readInts(o, "wx", wx); readInts(o, "wy", wy); readInts(o, "wth", wth);
+            int[] ws = {1, 1, 1}; readInts(o, "ws", ws);
+            for (int i = 0; i < 3; i++) { wshow[i] = ws[i] != 0; wth[i] = Math.max(0, Math.min(THEMES.length - 1, wth[i])); }
         } catch (Exception ignored) {}
+    }
+
+    static void readInts(JsonObject o, String key, int[] arr) {
+        if (!o.has(key)) return;
+        JsonArray a = o.getAsJsonArray(key);
+        for (int i = 0; i < arr.length && i < a.size(); i++) arr[i] = a.get(i).getAsInt();
+    }
+
+    static JsonArray ints(int[] arr) {
+        JsonArray a = new JsonArray();
+        for (int v : arr) a.add(v);
+        return a;
     }
 
     static void save() {
@@ -709,6 +1035,8 @@ public class DawnPay implements ClientModInitializer {
             o.addProperty("v", CONFIG_VERSION);
             o.addProperty("baseline", baseline); o.addProperty("date", baselineDate); o.addProperty("min", minAnim);
             o.addProperty("streak", winstreak); o.addProperty("best", bestStreak);
+            o.add("wx", ints(wx)); o.add("wy", ints(wy)); o.add("wth", ints(wth));
+            o.add("ws", ints(new int[]{wshow[0] ? 1 : 0, wshow[1] ? 1 : 0, wshow[2] ? 1 : 0}));
             Files.writeString(FILE, o.toString());
         } catch (Exception ignored) {}
     }
