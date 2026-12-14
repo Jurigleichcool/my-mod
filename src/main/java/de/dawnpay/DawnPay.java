@@ -18,8 +18,8 @@ import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.Font;
 import net.minecraft.client.gui.GuiGraphicsExtractor;
-import net.minecraft.client.gui.components.Button;
 import net.minecraft.client.gui.screens.Screen;
+import net.minecraft.client.input.MouseButtonEvent;
 import net.minecraft.client.resources.sounds.SimpleSoundInstance;
 import net.minecraft.network.chat.Component;
 import net.minecraft.resources.Identifier;
@@ -31,13 +31,16 @@ import java.awt.image.BufferedImage;
 import java.io.ByteArrayInputStream;
 import java.nio.file.*;
 import java.time.LocalDate;
+import java.time.LocalTime;
 import java.util.*;
+import java.util.function.Supplier;
 import java.util.regex.*;
 
 public class DawnPay implements ClientModInitializer {
-    // ===== Einstellungen =====
-    static long minAnim = 100_000_000L;   // ab hier Santa-Animation (per /dawnpay min <Betrag> oder im Menü änderbar)
-    static final long ANIM_MS = 7000;
+    // ===== Settings =====
+    static long minAnim = 1L;             // animation for every payment of at least this much (change in menu or /dawnpay min <amount>)
+    static final long ANIM_MS = 5000;
+    static final int CONFIG_VERSION = 2;
     static final Pattern PAY = Pattern.compile("(?i)(\\S{1,24})\\s+(?:paid|payed|sent)\\s+you\\s+\\$?\\s*([\\d.,]+\\s?[KMBT]?)");
     static final Pattern MONEY = Pattern.compile("(?i)money\\D{0,6}([\\d.,]+\\s?[KMBT]?)");
     static final Pattern NUM_LINE = Pattern.compile("(?i)^[^\\p{L}\\d]*(\\d[\\d.,]*\\s?[KMBT]?)\\s*$");
@@ -45,18 +48,23 @@ public class DawnPay implements ClientModInitializer {
 
     static final Path FILE = FabricLoader.getInstance().getConfigDir().resolve("dawnpay.json");
 
-    // ===== Zustand =====
+    // ===== State =====
     static long baseline = -1, current = -1;
     static String baselineDate = "";
+    static long sessionBase = -1, sessionStart = 0;
     static int winstreak = 0, bestStreak = 0;
+    static int openMenuTab = -1;
 
     record Toast(String text, long start) {}
+    record Pay(String name, long amount) {}
     static final List<Toast> toasts = new ArrayList<>();
+    static final ArrayDeque<Pay> animQueue = new ArrayDeque<>();
+    static final ArrayDeque<String> history = new ArrayDeque<>();
     static String animName = null; static long animStart = 0, animAmount = 0;
     static KeyMapping ahKey, menuKey;
     static String lastMsg = ""; static long lastMsgTime = 0;
 
-    // Auktion
+    // Auction
     static boolean aucActive = false, aucDone = false;
     static String aucItem = "";
     static long aucEnd = 0, aucDoneAt = 0, aucWinAmount = 0;
@@ -66,15 +74,15 @@ public class DawnPay implements ClientModInitializer {
     @Override public void onInitializeClient() {
         load();
         KeyMapping.Category cat = KeyMapping.Category.register(Identifier.fromNamespaceAndPath("dawnpay", "main"));
-        ahKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.dawnpay.ah", InputConstants.Type.KEYSYM, 75 /* K */, cat));
-        menuKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("key.dawnpay.menu", InputConstants.Type.KEYSYM, 77 /* M */, cat));
+        ahKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("Open auction house (/ah)", InputConstants.Type.KEYSYM, 75 /* K */, cat));
+        menuKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("Open DawnPay menu", InputConstants.Type.KEYSYM, 77 /* M */, cat));
 
         ClientReceiveMessageEvents.GAME.register((msg, overlay) -> {
             String text = msg.getString();
             Matcher m = PAY.matcher(text);
             if (!m.find()) return;
             long now = System.currentTimeMillis();
-            if (text.equals(lastMsg) && now - lastMsgTime < 1500) return;   // Doppelte (z.B. Actionbar) ignorieren
+            if (text.equals(lastMsg) && now - lastMsgTime < 1500) return;   // ignore duplicates (e.g. action bar)
             lastMsg = text; lastMsgTime = now;
             onPay(m.group(1), parse(m.group(2)));
         });
@@ -83,43 +91,48 @@ public class DawnPay implements ClientModInitializer {
             if (mc.level != null && mc.player != null && mc.player.tickCount % 20 == 0) readScoreboard(mc);
             if (aucActive && System.currentTimeMillis() >= aucEnd) finishAuction();
             while (ahKey.consumeClick()) if (mc.player != null) mc.player.connection.sendCommand("ah");
-            while (menuKey.consumeClick()) if (mc.player != null && mc.gui.screen() == null) mc.gui.setScreen(new MenuScreen());
+            while (menuKey.consumeClick()) if (mc.player != null && mc.gui.screen() == null) openMenuTab = 0;
+            if (openMenuTab >= 0 && mc.player != null && mc.gui.screen() == null) {
+                int tab = openMenuTab; openMenuTab = -1;
+                mc.gui.setScreen(new MenuScreen(tab));
+            }
         });
 
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, ctx) -> {
             dispatcher.register(ClientCommands.literal("dawnpay")
                 .then(ClientCommands.literal("test")
                     .then(ClientCommands.argument("name", StringArgumentType.word())
-                        .executes(c -> { onPay(StringArgumentType.getString(c, "name"), Math.max(150_000_000L, minAnim)); return 1; })))
-                .then(ClientCommands.literal("menu")
-                    .executes(c -> { Minecraft.getInstance().execute(() -> Minecraft.getInstance().gui.setScreen(new MenuScreen())); return 1; }))
+                        .executes(c -> { testAnimation(StringArgumentType.getString(c, "name")); return 1; })))
+                .then(ClientCommands.literal("menu").executes(c -> { openMenuTab = 0; return 1; }))
                 .then(ClientCommands.literal("min")
-                    .executes(c -> fb(c, "Animation ab " + fmt(minAnim)))
-                    .then(ClientCommands.argument("betrag", StringArgumentType.word())
+                    .executes(c -> fb(c, "Animation for payments of at least " + fmt(minAnim)))
+                    .then(ClientCommands.argument("amount", StringArgumentType.word())
                         .executes(c -> {
-                            long v = parse(StringArgumentType.getString(c, "betrag"));
-                            if (v <= 0) return fb(c, "Ungültiger Betrag. Beispiel: /dawnpay min 10M");
+                            long v = parse(StringArgumentType.getString(c, "amount"));
+                            if (v <= 0) return fb(c, "Invalid amount. Example: /dawnpay min 10M");
                             minAnim = v; save();
-                            return fb(c, "Animation jetzt ab " + fmt(v));
+                            return fb(c, "Animation now for payments of at least " + fmt(v));
                         })))
                 .then(ClientCommands.literal("auction")
                     .then(ClientCommands.literal("start")
-                        .then(ClientCommands.argument("minuten", IntegerArgumentType.integer(1, 180))
+                        .then(ClientCommands.argument("minutes", IntegerArgumentType.integer(1, 180))
                             .executes(c -> {
-                                boolean ok = startAuction(IntegerArgumentType.getInteger(c, "minuten"));
-                                return fb(c, ok ? "Auktion gestartet für: " + aucItem : "Nimm das Item für die Auktion in die Hand!");
+                                boolean ok = startAuction(IntegerArgumentType.getInteger(c, "minutes"));
+                                return fb(c, ok ? "Auction started: " + aucItem : "Hold the item you want to auction!");
                             })))
-                    .then(ClientCommands.literal("stop").executes(c -> { if (aucActive) finishAuction(); return fb(c, "Auktion beendet."); }))
-                    .then(ClientCommands.literal("clear").executes(c -> { aucDone = false; aucActive = false; return fb(c, "Auktionsanzeige gelöscht."); }))));
+                    .then(ClientCommands.literal("stop").executes(c -> { if (aucActive) finishAuction(); return fb(c, "Auction ended."); }))
+                    .then(ClientCommands.literal("clear").executes(c -> { aucDone = false; aucActive = false; return fb(c, "Auction display cleared."); }))));
+
+            dispatcher.register(ClientCommands.literal("auctions").executes(c -> { openMenuTab = 0; return 1; }));
 
             dispatcher.register(ClientCommands.literal("winstreak")
                 .executes(c -> {
                     winstreak++; bestStreak = Math.max(bestStreak, winstreak); save();
-                    return fb(c, "Winstreak: " + winstreak + " (Rekord: " + bestStreak + ")");
+                    return fb(c, "Win streak: " + winstreak + " (best: " + bestStreak + ")");
                 })
                 .then(ClientCommands.literal("destroy").executes(c -> {
                     int old = winstreak; winstreak = 0; save();
-                    return fb(c, "Winstreak zerstört. Sie war bei " + old + ".");
+                    return fb(c, "Win streak destroyed. It was at " + old + ".");
                 })));
         });
 
@@ -129,28 +142,42 @@ public class DawnPay implements ClientModInitializer {
     static int fb(CommandContext<FabricClientCommandSource> c, String t) { c.getSource().sendFeedback(Component.literal(t)); return 1; }
     static void info(String t) { toasts.add(new Toast(t, System.currentTimeMillis())); }
 
-    // ===== Zahlungen =====
+    // ===== Payments =====
     static void onPay(String from, long amount) {
-        info("+" + fmt(amount) + " von " + from);
-        Minecraft mc = Minecraft.getInstance();
-        mc.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.EXPERIENCE_ORB_PICKUP, 1.2f));
+        info("+" + fmt(amount) + " from " + from);
+        LocalTime lt = LocalTime.now();
+        history.addFirst(String.format("%02d:%02d  %s  +%s", lt.getHour(), lt.getMinute(), from, fmt(amount)));
+        while (history.size() > 20) history.removeLast();
+        Minecraft.getInstance().getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.EXPERIENCE_ORB_PICKUP, 1.2f));
         if (aucActive) bids.merge(from, amount, Long::sum);
-        if (amount >= minAnim) {
-            animName = from; animAmount = amount; animStart = System.currentTimeMillis();
-            mc.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.PLAYER_LEVELUP, 1f));
-        }
+        if (amount >= minAnim) queueAnim(from, amount);
     }
 
-    // ===== Auktion =====
+    static void testAnimation(String name) {
+        info("+" + fmt(1_234_567) + " from " + name + " (test)");
+        queueAnim(name, 1_234_567);
+    }
+
+    static void queueAnim(String name, long amount) {
+        if (animName == null) startAnim(name, amount);
+        else if (animQueue.size() < 8) animQueue.add(new Pay(name, amount));
+    }
+
+    static void startAnim(String name, long amount) {
+        animName = name; animAmount = amount; animStart = System.currentTimeMillis();
+        Minecraft.getInstance().getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.PLAYER_LEVELUP, 1f));
+    }
+
+    // ===== Auction =====
     static boolean startAuction(int minutes) {
         Minecraft mc = Minecraft.getInstance();
         if (mc.player == null) return false;
         var stack = mc.player.getMainHandItem();
-        if (stack.isEmpty()) { info("Nimm das Item für die Auktion in die Hand!"); return false; }
+        if (stack.isEmpty()) { info("Hold the item you want to auction!"); return false; }
         aucItem = stack.getHoverName().getString() + (stack.getCount() > 1 ? " x" + stack.getCount() : "");
         bids.clear(); aucActive = true; aucDone = false; aucWinner = null; aucWinAmount = 0;
         aucEnd = System.currentTimeMillis() + minutes * 60_000L;
-        info("Auktion gestartet: " + aucItem + " (" + minutes + " Min)");
+        info("Auction started: " + aucItem + " (" + minutes + " min)");
         return true;
     }
 
@@ -158,18 +185,23 @@ public class DawnPay implements ClientModInitializer {
         aucActive = false; aucDone = true; aucDoneAt = System.currentTimeMillis();
         aucWinner = null; aucWinAmount = 0;
         for (var e : bids.entrySet()) if (e.getValue() > aucWinAmount) { aucWinner = e.getKey(); aucWinAmount = e.getValue(); }
-        Minecraft mc = Minecraft.getInstance();
-        mc.getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.PLAYER_LEVELUP, 1f));
-        info(aucWinner == null ? "Auktion vorbei: kein Gebot" : "Auktion vorbei: " + aucWinner + " gewinnt mit " + fmt(aucWinAmount));
+        Minecraft.getInstance().getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.PLAYER_LEVELUP, 1f));
+        info(aucWinner == null ? "Auction over: no bids" : "Auction over: " + aucWinner + " wins with " + fmt(aucWinAmount));
     }
 
-    // ===== Kontostand aus der Scoreboard-Seitenleiste lesen =====
+    static List<Map.Entry<String, Long>> sortedBids() {
+        List<Map.Entry<String, Long>> l = new ArrayList<>(bids.entrySet());
+        l.sort((a, b) -> Long.compare(b.getValue(), a.getValue()));
+        return l;
+    }
+
+    // ===== Read balance from the scoreboard sidebar =====
     static void readScoreboard(Minecraft mc) {
         Scoreboard sb = mc.level.getScoreboard();
         Objective obj = sb.getDisplayObjective(DisplaySlot.SIDEBAR);
         if (obj == null) return;
         List<PlayerScoreEntry> list = new ArrayList<>(sb.listPlayerScores(obj));
-        list.sort(Comparator.comparingInt(PlayerScoreEntry::value).reversed());   // oberste Zeile zuerst
+        list.sort(Comparator.comparingInt(PlayerScoreEntry::value).reversed());   // top line first
         long found = -1;
         for (PlayerScoreEntry e : list) {
             PlayerTeam team = sb.getPlayersTeam(e.owner());
@@ -185,36 +217,157 @@ public class DawnPay implements ClientModInitializer {
         }
         if (found < 0) return;
         current = found;
+        if (sessionBase < 0) { sessionBase = current; sessionStart = System.currentTimeMillis(); }
         String today = LocalDate.now().toString();
         if (baseline < 0 || !today.equals(baselineDate)) { baseline = current; baselineDate = today; save(); }
     }
 
-    // ===== Menü =====
+    // ===== Christmas menu =====
+    static class Btn {
+        final int x, y, w, h; final Supplier<String> label; final Runnable action; boolean active;
+        Btn(int x, int y, int w, int h, Supplier<String> label, Runnable action) {
+            this.x = x; this.y = y; this.w = w; this.h = h; this.label = label; this.action = action;
+        }
+        boolean hit(double mx, double my) { return mx >= x && mx < x + w && my >= y && my < y + h; }
+    }
+
     static class MenuScreen extends Screen {
-        MenuScreen() { super(Component.literal("DawnPay")); }
+        static final int PW = 340, PH = 220;
+        int tab, px, py;
+        final List<Btn> btns = new ArrayList<>();
+
+        MenuScreen(int tab) { super(Component.literal("DawnPay")); this.tab = tab; }
 
         @Override protected void init() {
-            int w = 220, x = this.width / 2 - w / 2, y = this.height / 2 - 80;
-            addRenderableWidget(Button.builder(Component.literal("Auktion starten: 5 Min (Item in Hand)"),
-                b -> { startAuction(5); onClose(); }).bounds(x, y, w, 20).build());
-            addRenderableWidget(Button.builder(Component.literal("Auktion starten: 10 Min (Item in Hand)"),
-                b -> { startAuction(10); onClose(); }).bounds(x, y + 24, w, 20).build());
-            addRenderableWidget(Button.builder(Component.literal("Auktion beenden / Anzeige löschen"),
-                b -> { if (aucActive) finishAuction(); else { aucDone = false; } onClose(); }).bounds(x, y + 48, w, 20).build());
-            addRenderableWidget(Button.builder(Component.literal("Animation ab: " + fmt(minAnim)), b -> {
-                long next = PRESETS[0];
-                for (long p : PRESETS) if (p > minAnim) { next = p; break; }
-                minAnim = next; save();
-                b.setMessage(Component.literal("Animation ab: " + fmt(minAnim)));
-            }).bounds(x, y + 80, w, 20).build());
-            addRenderableWidget(Button.builder(Component.literal("Winstreak +1"), b -> {
-                winstreak++; bestStreak = Math.max(bestStreak, winstreak); save();
-            }).bounds(x, y + 104, w / 2 - 2, 20).build());
-            addRenderableWidget(Button.builder(Component.literal("Winstreak zerstören"), b -> {
-                winstreak = 0; save();
-            }).bounds(x + w / 2 + 2, y + 104, w / 2 - 2, 20).build());
-            addRenderableWidget(Button.builder(Component.literal("Schließen"), b -> onClose())
-                .bounds(x, y + 136, w, 20).build());
+            px = (this.width - PW) / 2; py = (this.height - PH) / 2;
+            build();
+        }
+
+        void build() {
+            btns.clear();
+            String[] names = {"Auctions", "Profit", "Win Streak", "Settings"};
+            int tw = (PW - 20 - 12) / 4;
+            for (int i = 0; i < 4; i++) {
+                final int idx = i;
+                Btn b = new Btn(px + 10 + i * (tw + 4), py + 26, tw, 18, () -> names[idx], () -> { tab = idx; build(); });
+                b.active = i == tab;
+                btns.add(b);
+            }
+            int x = px + 10, cw = PW - 20, y = py + 52;
+            if (tab == 0) {
+                int bw = (cw - 8) / 3;
+                btns.add(new Btn(x, y, bw, 18, () -> "Start 5 min", () -> startAuction(5)));
+                btns.add(new Btn(x + bw + 4, y, bw, 18, () -> "Start 10 min", () -> startAuction(10)));
+                btns.add(new Btn(x + 2 * (bw + 4), y, bw, 18, () -> "Start 30 min", () -> startAuction(30)));
+                int hw = (cw - 4) / 2;
+                btns.add(new Btn(x, y + 22, hw, 18, () -> "End auction", () -> { if (aucActive) finishAuction(); else aucDone = false; }));
+                btns.add(new Btn(x + hw + 4, y + 22, hw, 18, () -> "Open /ah",
+                    () -> { Minecraft m = Minecraft.getInstance(); if (m.player != null) { onClose(); m.player.connection.sendCommand("ah"); } }));
+            } else if (tab == 1) {
+                btns.add(new Btn(x, y, cw, 18, () -> "Reset today's start balance", () -> { if (current >= 0) { baseline = current; baselineDate = LocalDate.now().toString(); save(); } }));
+            } else if (tab == 2) {
+                int hw = (cw - 4) / 2;
+                btns.add(new Btn(x, y, hw, 18, () -> "+1 Win", () -> { winstreak++; bestStreak = Math.max(bestStreak, winstreak); save(); }));
+                btns.add(new Btn(x + hw + 4, y, hw, 18, () -> "Destroy streak", () -> { winstreak = 0; save(); }));
+            } else {
+                btns.add(new Btn(x, y, cw, 18, () -> "Animation from: " + fmt(minAnim), () -> {
+                    long next = PRESETS[0];
+                    for (long p : PRESETS) if (p > minAnim) { next = p; break; }
+                    minAnim = next; save();
+                }));
+                btns.add(new Btn(x, y + 22, cw, 18, () -> "Test animation", () -> testAnimation("Santa")));
+            }
+            btns.add(new Btn(px + PW / 2 - 40, py + PH - 24, 80, 16, () -> "Close", this::onClose));
+        }
+
+        @Override public void extractRenderState(GuiGraphicsExtractor g, int mx, int my, float delta) {
+            super.extractRenderState(g, mx, my, delta);
+            long now = System.currentTimeMillis();
+            // candy-cane frame
+            g.fill(px - 3, py - 3, px + PW + 3, py + PH + 3, 0xFFFFFFFF);
+            for (int x = px - 3; x < px + PW + 3; x += 8) {
+                int col = (((x - px + 3) / 8) & 1) == 0 ? 0xFFC62832 : 0xFFFFFFFF;
+                int x2 = Math.min(x + 8, px + PW + 3);
+                g.fill(x, py - 3, x2, py, col); g.fill(x, py + PH, x2, py + PH + 3, col);
+            }
+            for (int y = py - 3; y < py + PH + 3; y += 8) {
+                int col = (((y - py + 3) / 8) & 1) == 0 ? 0xFFC62832 : 0xFFFFFFFF;
+                int y2 = Math.min(y + 8, py + PH + 3);
+                g.fill(px - 3, y, px, y2, col); g.fill(px + PW, y, px + PW + 3, y2, col);
+            }
+            g.fill(px, py, px + PW, py + PH, 0xF0123B26);
+            // falling snow
+            for (int i = 0; i < 36; i++) {
+                int sx = px + 4 + (int) (((i * 61) % (PW - 8)) + Math.sin(now / 700.0 + i) * 5);
+                int sy = py + (int) (((now / 28) + i * 37) % PH);
+                g.fill(sx, sy, sx + 2, sy + 2, 0x88FFFFFF);
+            }
+            String title = "* Merry Christmas! *";
+            g.text(font, title, px + (PW - font.width(title)) / 2, py + 9, 0xFFFFD34D, true);
+
+            for (Btn b : btns) {
+                boolean hover = b.hit(mx, my);
+                int base = b.active ? 0xFF2E8B4E : hover ? 0xFFD93A44 : 0xFFB3202A;
+                g.fill(b.x - 1, b.y - 1, b.x + b.w + 1, b.y + b.h + 1, 0xFF0E2A1A);      // dark-green outline
+                g.fill(b.x, b.y, b.x + b.w, b.y + b.h, base);
+                g.fill(b.x, b.y, b.x + b.w, b.y + 2, 0xCCFFFFFF);                         // snow cap
+                g.fill(b.x, b.y + b.h - 2, b.x + b.w, b.y + b.h, b.active ? 0xFF1F6137 : 0xFF7A1019);
+                String s = b.label.get();
+                g.text(font, s, b.x + (b.w - font.width(s)) / 2, b.y + (b.h - 8) / 2 + 1, 0xFFFFFFFF, true);
+            }
+
+            int tx = px + 12, ty = py + 100;
+            if (tab == 0) {
+                if (aucActive) {
+                    line(g, "Item: " + aucItem, tx, ty, 0xFFFFFFFF); ty += 11;
+                    line(g, "Time left: " + mmss(aucEnd - now), tx, ty, 0xFFFFAA55); ty += 11;
+                    var top = sortedBids();
+                    if (top.isEmpty()) line(g, "No bids yet - bids are payments you receive.", tx, ty, 0xFFB8C7BC);
+                    for (int i = 0; i < Math.min(5, top.size()); i++) {
+                        line(g, (i + 1) + ". " + top.get(i).getKey() + "  " + fmt(top.get(i).getValue()), tx, ty, i == 0 ? 0xFF9EE37D : 0xFFFFFFFF);
+                        ty += 11;
+                    }
+                } else if (aucDone) {
+                    line(g, "Last auction: " + aucItem, tx, ty, 0xFFFFFFFF); ty += 11;
+                    line(g, aucWinner == null ? "No bids." : "Winner: " + aucWinner + " with " + fmt(aucWinAmount), tx, ty, 0xFF9EE37D); ty += 11;
+                    line(g, "Give the item to the winner yourself.", tx, ty, 0xFFB8C7BC);
+                } else {
+                    line(g, "Hold the item you want to sell and press Start.", tx, ty, 0xFFFFFFFF); ty += 11;
+                    line(g, "The highest total payment you receive wins.", tx, ty, 0xFFB8C7BC);
+                }
+            } else if (tab == 1) {
+                long diff = (current >= 0 && baseline >= 0) ? current - baseline : 0;
+                line(g, "Today: " + (diff >= 0 ? "+" : "-") + fmt(Math.abs(diff)), tx, ty, diff >= 0 ? 0xFF55FF55 : 0xFFFF5555); ty += 11;
+                line(g, "Balance: " + (current >= 0 ? fmt(current) : "unknown"), tx, ty, 0xFFFFFFFF); ty += 11;
+                if (sessionBase >= 0 && current >= 0) {
+                    long sd = current - sessionBase;
+                    double hours = Math.max(0.01, (now - sessionStart) / 3_600_000.0);
+                    long perHour = Math.round(sd / hours);
+                    line(g, "Session: " + (sd >= 0 ? "+" : "-") + fmt(Math.abs(sd)) + "   (" + (perHour >= 0 ? "+" : "-") + fmt(Math.abs(perHour)) + "/h)", tx, ty, 0xFFFFFFFF);
+                    ty += 11;
+                }
+                line(g, "Recent payments:", tx, ty, 0xFFFFD34D); ty += 11;
+                int n = 0;
+                for (String h : history) { if (n++ >= 5) break; line(g, h, tx, ty, 0xFFB8C7BC); ty += 10; }
+                if (history.isEmpty()) line(g, "None yet.", tx, ty, 0xFFB8C7BC);
+            } else if (tab == 2) {
+                line(g, "Current streak: " + winstreak, tx, ty, 0xFFFFD34D); ty += 11;
+                line(g, "Best streak: " + bestStreak, tx, ty, 0xFFFFFFFF); ty += 16;
+                line(g, "/winstreak  - add a win", tx, ty, 0xFFB8C7BC); ty += 11;
+                line(g, "/winstreak destroy  - reset the streak", tx, ty, 0xFFB8C7BC);
+            } else {
+                line(g, "Payment animation for every payment of at least " + fmt(minAnim), tx, ty, 0xFFFFFFFF); ty += 11;
+                line(g, "Change it here or with /dawnpay min <amount>", tx, ty, 0xFFB8C7BC); ty += 16;
+                line(g, "Keys: M = menu, K = /ah   (change in Controls)", tx, ty, 0xFFB8C7BC); ty += 11;
+                line(g, "Commands: /auctions, /winstreak, /dawnpay test <name>", tx, ty, 0xFFB8C7BC);
+            }
+        }
+
+        void line(GuiGraphicsExtractor g, String s, int x, int y, int color) { g.text(font, s, x, y, color, true); }
+
+        @Override public boolean mouseClicked(MouseButtonEvent event, boolean doubled) {
+            for (Btn b : new ArrayList<>(btns)) if (b.hit(event.x(), event.y())) { b.action.run(); return true; }
+            return super.mouseClicked(event, doubled);
         }
     }
 
@@ -235,23 +388,23 @@ public class DawnPay implements ClientModInitializer {
 
         if (current >= 0 && baseline >= 0) {
             long diff = current - baseline;
-            label(g, font, "Heute: " + (diff >= 0 ? "+" : "-") + fmt(Math.abs(diff)), 6, y, diff >= 0 ? 0xFF55FF55 : 0xFFFF5555);
+            label(g, font, "Today: " + (diff >= 0 ? "+" : "-") + fmt(Math.abs(diff)), 6, y, diff >= 0 ? 0xFF55FF55 : 0xFFFF5555);
             y += 14;
         }
-        label(g, font, "Winstreak: " + winstreak + "  (Rekord " + bestStreak + ")", 6, y, 0xFFFFD34D); y += 14;
+        label(g, font, "Win streak: " + winstreak + "  (best " + bestStreak + ")", 6, y, 0xFFFFD34D); y += 14;
 
         if (aucActive) {
-            label(g, font, "Auktion: " + aucItem, 6, y, 0xFFFFFFFF); y += 12;
-            String top = "Noch kein Gebot";
+            label(g, font, "Auction: " + aucItem, 6, y, 0xFFFFFFFF); y += 12;
+            String top = "No bids yet";
             String bn = null; long ba = 0;
             for (var e : bids.entrySet()) if (e.getValue() > ba) { bn = e.getKey(); ba = e.getValue(); }
-            if (bn != null) top = "Höchstgebot: " + fmt(ba) + " (" + bn + ")";
+            if (bn != null) top = "Top bid: " + fmt(ba) + " (" + bn + ")";
             label(g, font, top, 6, y, 0xFF9EE37D); y += 12;
-            label(g, font, "Noch: " + mmss(aucEnd - now), 6, y, 0xFFFFAA55); y += 14;
+            label(g, font, "Time left: " + mmss(aucEnd - now), 6, y, 0xFFFFAA55); y += 14;
         } else if (aucDone) {
             if (now - aucDoneAt > 180_000) aucDone = false;
-            label(g, font, "Auktion vorbei: " + aucItem, 6, y, 0xFFFFFFFF); y += 12;
-            label(g, font, aucWinner == null ? "Kein Gebot" : "Gewinner: " + aucWinner + " mit " + fmt(aucWinAmount), 6, y, 0xFF9EE37D); y += 14;
+            label(g, font, "Auction over: " + aucItem, 6, y, 0xFFFFFFFF); y += 12;
+            label(g, font, aucWinner == null ? "No bids" : "Winner: " + aucWinner + " with " + fmt(aucWinAmount), 6, y, 0xFF9EE37D); y += 14;
         }
 
         toasts.removeIf(t -> now - t.start > 5000);
@@ -265,15 +418,19 @@ public class DawnPay implements ClientModInitializer {
 
         if (animName != null) {
             long t = now - animStart;
-            if (t > ANIM_MS) { animName = null; return; }
-            drawAnimation(g, font, w, h, t);
+            if (t > ANIM_MS) {
+                animName = null;
+                Pay nx = animQueue.poll();
+                if (nx != null) startAnim(nx.name(), nx.amount());
+            } else drawAnimation(g, font, w, h, t);
         }
     }
 
-    // ===== 3D-Figur aus texturierten Quadern (Skin "Christmas Duck"), dreht sich leicht hin und her =====
+    // ===== 3D figure made of textured boxes (skin "Christmas Duck"), waves a sign =====
     static final class Part {
         final int ox, oy, oz, w, h, d;
-        final int[][] front, back, left, right;      // [Zeile][Spalte] als ARGB, 0 = durchsichtig
+        boolean wave;                                 // moves with the waving arm
+        final int[][] front, back, left, right;      // [row][column] as ARGB, 0 = transparent
         Part(int ox, int oy, int oz, int w, int h, int d) {
             this.ox = ox; this.oy = oy; this.oz = oz; this.w = w; this.h = h; this.d = d;
             front = new int[h][w]; back = new int[h][w]; left = new int[h][d]; right = new int[h][d];
@@ -332,18 +489,20 @@ public class DawnPay implements ClientModInitializer {
 
     static final List<Part> MODEL = loadModel();
 
+    static Part wavy(Part p) { p.wave = true; return p; }
+
     static List<Part> loadModel() {
         try {
             BufferedImage img = ImageIO.read(new ByteArrayInputStream(Base64.getDecoder().decode(SKIN_B64)));
             List<Part> l = new ArrayList<>();
-            //                 Bild  x   y   z   w  h  d   Basis-UV  Overlay-UV  kopfüber
-            l.add(skinPart(img, -4, 20, -2, 4, 12, 4, 0, 16, 0, 32, false));     // rechtes Bein
-            l.add(skinPart(img, 0, 20, -2, 4, 12, 4, 16, 48, 0, 48, false));     // linkes Bein
-            l.add(skinPart(img, -7, 8, -2, 3, 12, 4, 40, 16, 40, 32, false));    // rechter Arm (hängt)
-            l.add(skinPart(img, -4, 8, -2, 8, 12, 4, 16, 16, 16, 32, false));    // Körper
-            l.add(skinPart(img, 4, -2, -2, 3, 12, 4, 32, 48, 48, 48, true));     // linker Arm (hoch)
-            l.add(skinPart(img, -4, 0, -4, 8, 8, 8, 0, 0, 32, 0, false));        // Kopf mit Mütze
-            l.add(solidPart(5, -14, -1, 2, 12, 2, 0x6B4A24));                    // Stab
+            //                 image  x   y   z   w  h  d  base-UV  overlay-UV  upside-down
+            l.add(skinPart(img, -4, 20, -2, 4, 12, 4, 0, 16, 0, 32, false));            // right leg
+            l.add(skinPart(img, 0, 20, -2, 4, 12, 4, 16, 48, 0, 48, false));            // left leg
+            l.add(skinPart(img, -7, 8, -2, 3, 12, 4, 40, 16, 40, 32, false));           // right arm (hanging)
+            l.add(skinPart(img, -4, 8, -2, 8, 12, 4, 16, 16, 16, 32, false));           // body
+            l.add(wavy(skinPart(img, 4, -2, -2, 3, 12, 4, 32, 48, 48, 48, true)));      // left arm (raised)
+            l.add(skinPart(img, -4, 0, -4, 8, 8, 8, 0, 0, 32, 0, false));               // head + hat
+            l.add(wavy(solidPart(5, -7, -1, 2, 5, 2, 0x7A5C33)));                       // sign post
             return l;
         } catch (Throwable e) {
             return fallbackModel();
@@ -356,10 +515,10 @@ public class DawnPay implements ClientModInitializer {
         l.add(solidPart(0, 20, -2, 4, 12, 4, 0xD8341A));
         l.add(solidPart(-7, 8, -2, 3, 12, 4, 0xE04020));
         l.add(solidPart(-4, 8, -2, 8, 12, 4, 0xE04020));
-        l.add(solidPart(4, -2, -2, 3, 12, 4, 0xE04020));
+        l.add(wavy(solidPart(4, -2, -2, 3, 12, 4, 0xE04020)));
         l.add(solidPart(-4, 0, -4, 8, 8, 8, 0xF0C8A0));
         l.add(solidPart(-4, -3, -4, 8, 3, 8, 0xD8341A));
-        l.add(solidPart(5, -14, -1, 2, 12, 2, 0x6B4A24));
+        l.add(wavy(solidPart(5, -7, -1, 2, 5, 2, 0x7A5C33)));
         return l;
     }
 
@@ -389,7 +548,7 @@ public class DawnPay implements ClientModInitializer {
         return p;
     }
 
-    /** Zweite Hautschicht (Mütze, Jacke ...) liegt über der ersten; wo sie durchsichtig ist, gilt die Basis. */
+    /** The second skin layer (hat, jacket ...) lies on top; where it is transparent the base layer shows. */
     static int tex(BufferedImage img, int bu, int bv, int ou, int ov, int w, int d, int face, int i, int j, int k) {
         int c = texel(img, ou, ov, w, d, face, i, j, k);
         if ((c >>> 24) < 128) c = texel(img, bu, bv, w, d, face, i, j, k);
@@ -398,10 +557,10 @@ public class DawnPay implements ClientModInitializer {
 
     static int texel(BufferedImage img, int u, int v, int w, int d, int face, int i, int j, int k) {
         int x, y;
-        if (face == 0)      { x = u + d + i;                   y = v + d + j; }   // vorn
-        else if (face == 1) { x = u + d + w + d + (w - 1 - i); y = v + d + j; }   // hinten
-        else if (face == 2) { x = u + d + w + k;               y = v + d + j; }   // Seite (x groß)
-        else                { x = u + (d - 1 - k);             y = v + d + j; }   // Seite (x klein)
+        if (face == 0)      { x = u + d + i;                   y = v + d + j; }   // front
+        else if (face == 1) { x = u + d + w + d + (w - 1 - i); y = v + d + j; }   // back
+        else if (face == 2) { x = u + d + w + k;               y = v + d + j; }   // side (large x)
+        else                { x = u + (d - 1 - k);             y = v + d + j; }   // side (small x)
         if (x < 0 || y < 0 || x >= img.getWidth() || y >= img.getHeight()) return 0;
         return img.getRGB(x, y);
     }
@@ -415,36 +574,37 @@ public class DawnPay implements ClientModInitializer {
         return -(p.ox + p.w / 2.0) * sa + (p.oz + p.d / 2.0) * ca;
     }
 
-    static void drawFigure(GuiGraphicsExtractor g, float cx, float feetY, double ang, int S) {
+    static void drawFigure(GuiGraphicsExtractor g, float cx, float feetY, double ang, int S, double wave) {
         double ca = Math.cos(ang), sa = Math.sin(ang);
         List<Part> order = new ArrayList<>(MODEL);
-        order.sort((a, b) -> Double.compare(depthOf(b, sa, ca), depthOf(a, sa, ca)));   // von hinten nach vorn
+        order.sort((a, b) -> Double.compare(depthOf(b, sa, ca), depthOf(a, sa, ca)));   // back to front
         for (Part p : order) {
-            // Senkrechte Flächen bleiben beim Drehen Rechtecke -> saubere Kanten, keine Lücken
+            double wx = p.wave ? wave * 1.6 : 0, wy = p.wave ? -Math.abs(wave) * 0.8 : 0;
+            double bx = p.ox + wx, by = p.oy + wy;
+            // vertical faces stay rectangles when turning -> clean edges, no gaps
             boolean frontVisible = ca > 0;
             int[][] face = frontVisible ? p.front : p.back;
             double z = frontVisible ? p.oz : p.oz + p.d;
             for (int j = 0; j < p.h; j++) for (int i = 0; i < p.w; i++) {
                 int c = face[j][i];
                 if ((c >>> 24) < 128) continue;
-                int x1 = (int) Math.round(cx + ((p.ox + i) * ca + z * sa) * S);
-                int x2 = (int) Math.round(cx + ((p.ox + i + 1) * ca + z * sa) * S);
-                int y1 = (int) Math.round(feetY + (p.oy + j - 32) * S);
-                int y2 = (int) Math.round(feetY + (p.oy + j + 1 - 32) * S);
+                int x1 = (int) Math.round(cx + ((bx + i) * ca + z * sa) * S);
+                int x2 = (int) Math.round(cx + ((bx + i + 1) * ca + z * sa) * S);
+                int y1 = (int) Math.round(feetY + (by + j - 32) * S);
+                int y2 = (int) Math.round(feetY + (by + j + 1 - 32) * S);
                 g.fill(Math.min(x1, x2), y1, Math.max(x1, x2), y2, shade(c, 1.0f));
             }
-            // eine Seitenfläche
             if (Math.abs(sa) > 0.02) {
                 boolean xMax = sa > 0;
                 int[][] side = xMax ? p.left : p.right;
-                double x = xMax ? p.ox + p.w : p.ox;
+                double x = xMax ? bx + p.w : bx;
                 for (int j = 0; j < p.h; j++) for (int k = 0; k < p.d; k++) {
                     int c = side[j][k];
                     if ((c >>> 24) < 128) continue;
                     int x1 = (int) Math.round(cx + (x * ca + (p.oz + k) * sa) * S);
                     int x2 = (int) Math.round(cx + (x * ca + (p.oz + k + 1) * sa) * S);
-                    int y1 = (int) Math.round(feetY + (p.oy + j - 32) * S);
-                    int y2 = (int) Math.round(feetY + (p.oy + j + 1 - 32) * S);
+                    int y1 = (int) Math.round(feetY + (by + j - 32) * S);
+                    int y2 = (int) Math.round(feetY + (by + j + 1 - 32) * S);
                     g.fill(Math.min(x1, x2), y1, Math.max(x1, x2), y2, shade(c, 0.78f));
                 }
             }
@@ -452,36 +612,41 @@ public class DawnPay implements ClientModInitializer {
     }
 
     static void drawAnimation(GuiGraphicsExtractor g, Font font, int w, int h, long t) {
-        float in = Math.min(1f, t / 700f), out = t > ANIM_MS - 700 ? (ANIM_MS - t) / 700f : 1f;
+        float in = Math.min(1f, t / 500f), out = t > ANIM_MS - 500 ? (ANIM_MS - t) / 500f : 1f;
         float k = Math.min(in, out);
         float ease = 1f - (float) Math.pow(1 - k, 3);
 
-        // Schnee
+        // snow
         for (int i = 0; i < 40; i++) {
             float sx = ((i * 97) % Math.max(1, w)) + (float) Math.sin(t / 500.0 + i) * 8;
-            float sy = ((t / 14f) + i * 53) % h;
+            float sy = ((t / 14f) + i * 53) % Math.max(1, h);
             g.fill((int) sx, (int) sy, (int) sx + 2, (int) sy + 2, ((int) (150 * k) << 24) | 0xFFFFFF);
         }
 
-        final int S = 4;                                   // Pixel pro Einheit
-        float cx = w / 2f, feetY = (h - 10) + (1 - ease) * 260f;
-        double ang = Math.sin(t / 700.0) * 0.45;
-        drawFigure(g, cx, feetY, ang, S);
+        final int S = 3;                                   // pixels per skin pixel
+        float cx = w / 2f, feetY = 178 - (1 - ease) * 260f;   // slides down from the top
+        double ang = Math.sin(t / 900.0) * 0.3;
+        double wave = Math.sin(t / 140.0);                 // waving
+        drawFigure(g, cx, feetY, ang, S, wave);
 
-        // Schild oben auf dem Stab
-        String name = animName, bold = "§l" + name, amt = fmt(animAmount);
-        int sw = Math.max(90, Math.max(font.width(bold), font.width(amt)) + 18), sh = 30;
-        int sx = (int) (cx + 6 * Math.cos(ang) * S) - sw / 2;
-        int sy = (int) (feetY + (-14 - 32) * S) - sh;
-        g.fill(sx + 2, sy + 3, sx + sw + 4, sy + sh + 3, 0x66000000);           // Schatten
-        g.fill(sx - 2, sy - 2, sx + sw + 2, sy + sh + 2, 0xFF3B2A12);           // Rahmen
-        g.fill(sx, sy, sx + sw, sy + sh, 0xFFD8B27A);                           // Holz
-        g.fill(sx, sy, sx + sw, sy + 2, 0xFFE8C994);                            // Glanz
-        g.text(font, bold, sx + (sw - font.width(bold)) / 2, sy + 6, 0xFF1A1A1A, false);
-        g.text(font, amt, sx + (sw - font.width(amt)) / 2, sy + 18, 0xFF7A1010, false);
+        // Oak sign on the post
+        double wx = wave * 1.6, wy = -Math.abs(wave) * 0.8;
+        String name = animName, amt = fmt(animAmount);
+        int sw = Math.max(84, Math.max(font.width(name), font.width(amt)) + 16);
+        int sh = Math.max(40, sw / 2);
+        int sx = (int) (cx + (6 + wx) * Math.cos(ang) * S) - sw / 2;
+        int sy = (int) (feetY + (-7 + wy - 32) * S) - sh;
+        g.fill(sx + 2, sy + 3, sx + sw + 4, sy + sh + 3, 0x55000000);           // shadow
+        g.fill(sx - 2, sy - 2, sx + sw + 2, sy + sh + 2, 0xFF5E4527);           // dark oak outline
+        g.fill(sx, sy, sx + sw, sy + sh, 0xFFB8945F);                           // oak planks
+        for (int ly = sy + sh / 4; ly < sy + sh - 2; ly += sh / 4) g.fill(sx, ly, sx + sw, ly + 1, 0x30000000);   // plank lines
+        g.fill(sx, sy, sx + sw, sy + 1, 0x40FFFFFF);                            // light top edge
+        g.fill(sx, sy + sh - 2, sx + sw, sy + sh, 0xFFA07C4C);                  // darker bottom edge
+        g.text(font, name, sx + (sw - font.width(name)) / 2, sy + sh / 2 - 10, 0xFF000000, false);
+        g.text(font, amt, sx + (sw - font.width(amt)) / 2, sy + sh / 2 + 2, 0xFF000000, false);
     }
 
-    // ===== Hilfsfunktionen =====
+    // ===== Helpers =====
     static long parse(String s) {
         s = s.replace(",", "").replace(" ", "").toUpperCase();
         if (s.isEmpty()) return 0;
@@ -505,7 +670,8 @@ public class DawnPay implements ClientModInitializer {
             JsonObject o = JsonParser.parseString(Files.readString(FILE)).getAsJsonObject();
             if (o.has("baseline")) baseline = o.get("baseline").getAsLong();
             if (o.has("date")) baselineDate = o.get("date").getAsString();
-            if (o.has("min")) minAnim = o.get("min").getAsLong();
+            // older versions stored 100M as default; only trust the stored value from config version 2 on
+            if (o.has("v") && o.get("v").getAsInt() >= CONFIG_VERSION && o.has("min")) minAnim = o.get("min").getAsLong();
             if (o.has("streak")) winstreak = o.get("streak").getAsInt();
             if (o.has("best")) bestStreak = o.get("best").getAsInt();
         } catch (Exception ignored) {}
@@ -514,6 +680,7 @@ public class DawnPay implements ClientModInitializer {
     static void save() {
         try {
             JsonObject o = new JsonObject();
+            o.addProperty("v", CONFIG_VERSION);
             o.addProperty("baseline", baseline); o.addProperty("date", baselineDate); o.addProperty("min", minAnim);
             o.addProperty("streak", winstreak); o.addProperty("best", bestStreak);
             Files.writeString(FILE, o.toString());
