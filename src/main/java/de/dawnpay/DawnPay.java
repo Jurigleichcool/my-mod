@@ -26,6 +26,9 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.world.scores.*;
 
+import javax.imageio.ImageIO;
+import java.awt.image.BufferedImage;
+import java.io.ByteArrayInputStream;
 import java.nio.file.*;
 import java.time.LocalDate;
 import java.util.*;
@@ -270,7 +273,7 @@ public class DawnPay implements ClientModInitializer {
     // ===== 3D-Weihnachtsmann aus Voxeln (dreht sich leicht, Schild an einem Stab) =====
     record Vox(float x, float y, float z, int color) {}
     record Proj(float d, int x, int y, int c) {}
-    static final List<Vox> MODEL = buildModel();
+    static final List<Vox> MODEL = loadModel();
 
     static void box(List<Vox> l, int x0, int y0, int z0, int x1, int y1, int z1, int col) {
         for (int x = x0; x < x1; x++) for (int y = y0; y < y1; y++) for (int z = z0; z < z1; z++)
@@ -278,7 +281,108 @@ public class DawnPay implements ClientModInitializer {
                 l.add(new Vox(x + 0.5f, y + 0.5f, z + 0.5f, col));
     }
 
-    static List<Vox> buildModel() {
+    // ===== Skin (Christmas Duck, slim 64x64) als Base64 eingebettet =====
+    static final String SKIN_B64 =
+        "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";
+
+    static List<Vox> loadModel() {
+        try {
+            BufferedImage img = ImageIO.read(new ByteArrayInputStream(Base64.getDecoder().decode(SKIN_B64)));
+            return skinModel(img);
+        } catch (Throwable e) {
+            return fallbackModel();      // falls ImageIO fehlt: einfarbiger Weihnachtsmann
+        }
+    }
+
+    /** Baut aus der Skin-Textur ein Voxel-Modell: jedes Pixel der sichtbaren Fläche wird ein Würfel. */
+    static List<Vox> skinModel(BufferedImage img) {
+        List<Vox> l = new ArrayList<>();
+        //   Bild, Position x,y,z, Maße w,h,d, Basis-UV, Overlay-UV, kopfüber
+        part(l, img, -4, 0, -4, 8, 8, 8, 0, 0, 32, 0, false);        // Kopf (+ Mütze)
+        part(l, img, -4, 8, -2, 8, 12, 4, 16, 16, 16, 32, false);    // Körper (+ Jacke)
+        part(l, img, -4, 20, -2, 4, 12, 4, 0, 16, 0, 32, false);     // rechtes Bein
+        part(l, img, 0, 20, -2, 4, 12, 4, 16, 48, 0, 48, false);     // linkes Bein
+        part(l, img, -7, 8, -2, 3, 12, 4, 40, 16, 40, 32, false);    // rechter Arm hängt
+        part(l, img, 4, -2, -2, 3, 12, 4, 32, 48, 48, 48, true);     // linker Arm hoch
+        box(l, 5, -14, -1, 7, -2, 1, 0x6B4A24);                      // Stab
+        return l;
+    }
+
+    static void part(List<Vox> l, BufferedImage img, int ox, int oy, int oz, int w, int h, int d,
+                     int bu, int bv, int ou, int ov, boolean flip) {
+        for (int i = 0; i < w; i++) for (int j = 0; j < h; j++) for (int k = 0; k < d; k++) {
+            boolean fr = k == 0, bk = k == d - 1, lf = i == w - 1, rt = i == 0, tp = j == 0, bt = j == h - 1;
+            if (!(fr || bk || lf || rt || tp || bt)) continue;
+            int jj = flip ? h - 1 - j : j;
+            boolean top = flip ? bt : tp;
+            int c = texel(img, ou, ov, w, h, d, i, jj, k, fr, bk, lf, rt, top);
+            if ((c >>> 24) < 128) c = texel(img, bu, bv, w, h, d, i, jj, k, fr, bk, lf, rt, top);
+            if ((c >>> 24) < 128) continue;
+            l.add(new Vox(ox + i + 0.5f, oy + j + 0.5f, oz + k + 0.5f, c & 0xFFFFFF));
+        }
+    }
+
+    static int texel(BufferedImage img, int u, int v, int w, int h, int d, int i, int j, int k,
+                     boolean fr, boolean bk, boolean lf, boolean rt, boolean top) {
+        int x, y;
+        if (fr)      { x = u + d + i;              y = v + d + j; }
+        else if (bk) { x = u + d + w + d + (w - 1 - i); y = v + d + j; }
+        else if (lf) { x = u + d + w + k;          y = v + d + j; }
+        else if (rt) { x = u + (d - 1 - k);        y = v + d + j; }
+        else if (top){ x = u + d + i;              y = v + (d - 1 - k); }
+        else         { x = u + d + w + i;          y = v + k; }
+        if (x < 0 || y < 0 || x >= img.getWidth() || y >= img.getHeight()) return 0;
+        return img.getRGB(x, y);
+    }
+
+    static List<Vox> fallbackModel() {
         final int RED = 0xD8341A, RED2 = 0xE04020, WHITE = 0xEDEDED, BLACK = 0x1E1E1E, GOLD = 0xE8C020,
                   SKIN = 0xF0C8A0, BEARD = 0xE8C040, BROWN = 0x6B4A24, DARK = 0x202020;
         List<Vox> l = new ArrayList<>();
