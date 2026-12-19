@@ -96,32 +96,11 @@ public class DawnPay implements ClientModInitializer {
         menuKey = KeyMappingHelper.registerKeyMapping(new KeyMapping("Open DawnPay menu", InputConstants.Type.KEYSYM, 77 /* M */, cat));
 
         ClientReceiveMessageEvents.GAME.register((msg, overlay) -> {
-            String text = msg.getString();
-            String who, amt;
-            Matcher m = PAY.matcher(text);
-            if (m.find()) { who = m.group(1); amt = m.group(2); }
-            else {
-                m = PAY2.matcher(text);
-                if (!m.find()) { handleOther(text); return; }
-                who = m.group(2); amt = m.group(1);
-            }
-            long now = System.currentTimeMillis();
-            if (text.equals(lastMsg) && now - lastMsgTime < 1500) return;   // ignore duplicates (e.g. action bar)
-            lastMsg = text; lastMsgTime = now;
-            onPay(who, parse(amt));
+            try { onGameMessage(msg.getString()); } catch (Throwable t) { errCount++; }
         });
 
-        ClientTickEvents.END_CLIENT_TICK.register(mc -> {
-            if (mc.level != null && mc.player != null && mc.player.tickCount % 20 == 0) readScoreboard(mc);
-            if (aucActive && System.currentTimeMillis() >= aucEnd) finishAuction();
-            twDrain();
-            if (gwActive && System.currentTimeMillis() >= gwEnd) finishGiveaway();
-            while (ahKey.consumeClick()) if (mc.player != null) mc.player.connection.sendCommand("ah");
-            while (menuKey.consumeClick()) if (mc.player != null && mc.gui.screen() == null) openMenuTab = 0;
-            if (openMenuTab != -1 && mc.player != null && mc.gui.screen() == null) {
-                int tab = openMenuTab; openMenuTab = -1;
-                mc.gui.setScreen(tab == -2 ? new HudEditScreen() : new MenuScreen(tab));
-            }
+        ClientTickEvents.END_CLIENT_TICK.register(mc0 -> {
+            try { tick(mc0); } catch (Throwable t) { errCount++; }
         });
 
         ClientCommandRegistrationCallback.EVENT.register((dispatcher, ctx) -> {
@@ -145,8 +124,16 @@ public class DawnPay implements ClientModInitializer {
                                 tierMin[lv] = v; normTiers(lv); save();
                                 return fb(c, "Level " + (lv + 1) + " (" + TIER_NAMES[lv] + ") now starts at " + fmt(tierMin[lv]));
                             }))))
+                .then(ClientCommands.literal("goal").then(ClientCommands.argument("amount", StringArgumentType.word()).executes(c -> {
+                    String a = StringArgumentType.getString(c, "amount");
+                    goalAmt = a.equalsIgnoreCase("off") ? 0 : parse(a); save();
+                    return fb(c, goalAmt <= 0 ? "Daily goal off." : "Daily goal: " + fmt(goalAmt)); })))
+                .then(ClientCommands.literal("help").executes(c -> {
+                    fb(c, "M = menu, K = /ah.  /profit [reset|add|sub]  /giveaway [start|stop|draw|test|mode|twitch]");
+                    fb(c, "/dawnpay test <name> [amount] | tier <1-7> <amount> | min <amount> | goal <amount|off> | hud | debug");
+                    return 1; }))
                 .then(ClientCommands.literal("debug").executes(c -> {
-                    fb(c, "balance=" + (current < 0 ? "unknown" : fmt(current)) + "  baseline=" + (baseline < 0 ? "?" : fmt(baseline)) + "  profitToday=" + signed(profitToday));
+                    fb(c, "errors=" + errCount + "/" + renderErrors + (renderOff ? " (effects disabled)" : "") + "  balance=" + (current < 0 ? "unknown" : fmt(current)) + "  baseline=" + (baseline < 0 ? "?" : fmt(baseline)) + "  profitToday=" + signed(profitToday));
                     for (String r : recentChat) fb(c, "chat: " + r);
                     return 1; }))
                 .then(ClientCommands.literal("menu").executes(c -> { openMenuTab = 0; return 1; }))
@@ -214,7 +201,15 @@ public class DawnPay implements ClientModInitializer {
                 })));
         });
 
-        HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("dawnpay", "hud"), (g, delta) -> render(g));
+        HudElementRegistry.addLast(Identifier.fromNamespaceAndPath("dawnpay", "hud"), (g, delta) -> {
+            if (renderOff) return;
+            try { render(g); } catch (Throwable t) {
+                renderErrors++;
+                animName = null; slotActive = false; animQueue.clear();
+                if (renderErrors <= 3) info("DawnPay render error: " + t.getClass().getSimpleName());
+                if (renderErrors > 15) renderOff = true;
+            }
+        });
     }
 
     static int fb(CommandContext<FabricClientCommandSource> c, String t) { c.getSource().sendFeedback(Component.literal(t)); return 1; }
@@ -226,7 +221,7 @@ public class DawnPay implements ClientModInitializer {
         LocalTime lt = LocalTime.now();
         history.addFirst(String.format("%02d:%02d  %s  +%s", lt.getHour(), lt.getMinute(), from, fmt(amount)));
         while (history.size() > 20) history.removeLast();
-        Minecraft.getInstance().getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.EXPERIENCE_ORB_PICKUP, 1.2f));
+        play(SimpleSoundInstance.forUI(SoundEvents.EXPERIENCE_ORB_PICKUP, 1.2f));
         if (aucActive) bids.merge(from, amount, Long::sum);
         // profit accounting: part of the payment may already be visible in the balance
         long now = System.currentTimeMillis();
@@ -235,7 +230,10 @@ public class DawnPay implements ClientModInitializer {
         profitToday += amount - u; profitSess += amount - u;
         payToday += amount; payAcc += u;
         paySess += amount; paySessAcc += u;
-        if (amount >= tierMin[0]) queueAnim(from, amount);
+        payerToday.merge(from, amount, Long::sum);
+        statCount++;
+        if (amount > statBiggest) { statBiggest = amount; statBiggestFrom = from; }
+        if (animOn && amount >= tierMin[0]) queueAnim(from, amount);
     }
 
     static long profitToday = 0, profitSess = 0, pendOut = 0, unexplOut = 0, unexplOutTime = 0;
@@ -271,6 +269,55 @@ public class DawnPay implements ClientModInitializer {
     static int slotWinIdx = 0, slotLastIdx = -1;
     static String slotWinner = "", slotPrize = "";
 
+    static int errCount = 0, renderErrors = 0;
+    static boolean renderOff = false, animOn = true, soundOn = true;
+
+    static void onGameMessage(String text) {
+        String who, amt;
+        Matcher m = PAY.matcher(text);
+        if (m.find()) { who = m.group(1); amt = m.group(2); }
+        else {
+            m = PAY2.matcher(text);
+            if (!m.find()) { handleOther(text); return; }
+            who = m.group(2); amt = m.group(1);
+        }
+        long now = System.currentTimeMillis();
+        if (text.equals(lastMsg) && now - lastMsgTime < 1500) return;   // ignore duplicates (e.g. action bar)
+        lastMsg = text; lastMsgTime = now;
+        onPay(who, parse(amt));
+    }
+
+    static void tick(Minecraft mc) {
+        if (mc.level != null && mc.player != null && mc.player.tickCount % 20 == 0) readScoreboard(mc);
+        if (aucActive && System.currentTimeMillis() >= aucEnd) finishAuction();
+        twDrain();
+        if (gwActive && System.currentTimeMillis() >= gwEnd) finishGiveaway();
+        while (ahKey.consumeClick()) if (mc.player != null) mc.player.connection.sendCommand("ah");
+        while (menuKey.consumeClick()) if (mc.player != null && mc.gui.screen() == null) openMenuTab = 0;
+        if (openMenuTab != -1 && mc.player != null && mc.gui.screen() == null) {
+            int tab = openMenuTab; openMenuTab = -1;
+            mc.gui.setScreen(tab == -2 ? new HudEditScreen() : new MenuScreen(tab));
+        }
+    }
+
+    static void play(SimpleSoundInstance si) {
+        if (soundOn) Minecraft.getInstance().getSoundManager().play(si);
+    }
+
+    static final Map<String, Long> payerToday = new LinkedHashMap<>();
+    static long statCount = 0, statBiggest = 0, goalAmt = 0;
+    static String statBiggestFrom = "";
+    static final long[] GOAL_STEPS = {0L, 1_000_000L, 5_000_000L, 10_000_000L, 25_000_000L, 50_000_000L, 100_000_000L, 250_000_000L, 500_000_000L, 1_000_000_000L, 5_000_000_000L, 10_000_000_000L};
+
+    static void resetStats() { payerToday.clear(); statCount = 0; statBiggest = 0; statBiggestFrom = ""; }
+
+    static long stepLong(long[] a, long v, int dir) {
+        int idx = 0;
+        for (int i = 0; i < a.length; i++) if (a[i] <= v) idx = i;
+        idx = Math.max(0, Math.min(a.length - 1, idx + dir));
+        return a[idx];
+    }
+
     static void noteChat(String t) {
         recentChat.addFirst(t.length() > 90 ? t.substring(0, 90) : t);
         while (recentChat.size() > 6) recentChat.removeLast();
@@ -278,7 +325,7 @@ public class DawnPay implements ClientModInitializer {
 
     static void resetProfit() {
         profitToday = 0; profitSess = 0; payToday = 0; payAcc = 0; paySess = 0; paySessAcc = 0;
-        pendOut = 0; unexpl = 0; unexplOut = 0;
+        pendOut = 0; unexpl = 0; unexplOut = 0; resetStats();
         if (current >= 0) { baseline = current; baselineDate = LocalDate.now().toString(); sessionBase = current; }
         sessionStart = System.currentTimeMillis();
         save();
@@ -554,7 +601,7 @@ public class DawnPay implements ClientModInitializer {
     static void startAnim(String name, long amount, int tier) {
         animName = name; animAmount = amount; animTier = tier; animMs = TIER_MS[tier];
         animStart = System.currentTimeMillis(); animSoundNext = 0;
-        Minecraft.getInstance().getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.PLAYER_LEVELUP, 1f));
+        play(SimpleSoundInstance.forUI(SoundEvents.PLAYER_LEVELUP, 1f));
     }
 
     // ===== Auction =====
@@ -574,7 +621,7 @@ public class DawnPay implements ClientModInitializer {
         aucActive = false; aucDone = true; aucDoneAt = System.currentTimeMillis();
         aucWinner = null; aucWinAmount = 0;
         for (var e : bids.entrySet()) if (e.getValue() > aucWinAmount) { aucWinner = e.getKey(); aucWinAmount = e.getValue(); }
-        Minecraft.getInstance().getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.PLAYER_LEVELUP, 1f));
+        play(SimpleSoundInstance.forUI(SoundEvents.PLAYER_LEVELUP, 1f));
         info(aucWinner == null ? "Auction over: no bids" : "Auction over: " + aucWinner + " wins with " + fmt(aucWinAmount));
     }
 
@@ -611,7 +658,7 @@ public class DawnPay implements ClientModInitializer {
         else if (found != prev) onBalanceUp(found - prev);
         if (sessionBase < 0) { sessionBase = current; sessionStart = System.currentTimeMillis(); }
         String today = LocalDate.now().toString();
-        if (baseline < 0 || !today.equals(baselineDate)) { baseline = current; baselineDate = today; payToday = 0; payAcc = 0; profitToday = 0; save(); }
+        if (baseline < 0 || !today.equals(baselineDate)) { baseline = current; baselineDate = today; payToday = 0; payAcc = 0; profitToday = 0; resetStats(); save(); }
     }
 
     // ===== Christmas menu =====
@@ -625,7 +672,7 @@ public class DawnPay implements ClientModInitializer {
 
     static class MenuScreen extends Screen {
         static final int PW = 420, PH = 240;
-        static final String[] TABS = {"Auctions", "Giveaway", "Profit", "Streak", "HUD", "Anims", "Settings"};
+        static final String[] TABS = {"Auctions", "Giveaway", "Profit", "Stats", "Streak", "HUD", "Anims", "Settings"};
         static final int[] GW_MIN_STEPS = {1, 2, 3, 5, 10, 15, 30, 60};
         int tab, px, py, X, Y, CW;
         final List<Btn> btns = new ArrayList<>();
@@ -647,7 +694,7 @@ public class DawnPay implements ClientModInitializer {
             btns.clear();
             for (int i = 0; i < TABS.length; i++) {
                 final int idx = i;
-                Btn b = new Btn(px + 8, py + 30 + i * 21, 86, 18, () -> TABS[idx], () -> { tab = idx; build(); });
+                Btn b = new Btn(px + 8, py + 28 + i * 19, 86, 17, () -> TABS[idx], () -> { tab = idx; build(); });
                 b.active = i == tab;
                 btns.add(b);
             }
@@ -677,16 +724,18 @@ public class DawnPay implements ClientModInitializer {
             } else if (tab == 2) {
                 btns.add(new Btn(X, y, CW, 18, () -> "Reset profit to 0", MenuScreen::resetP));
             } else if (tab == 3) {
+                stepper(y, () -> "Daily goal: " + (goalAmt <= 0 ? "off" : fmt(goalAmt)), () -> { goalAmt = stepLong(GOAL_STEPS, goalAmt, -1); save(); }, () -> { goalAmt = stepLong(GOAL_STEPS, goalAmt, 1); save(); });
+            } else if (tab == 4) {
                 int hw = (CW - 4) / 2;
                 btns.add(new Btn(X, y, hw, 18, () -> "+1 Win", () -> { winstreak++; bestStreak = Math.max(bestStreak, winstreak); save(); }));
                 btns.add(new Btn(X + hw + 4, y, hw, 18, () -> "Destroy streak", () -> { winstreak = 0; save(); }));
-            } else if (tab == 4) {
+            } else if (tab == 5) {
                 btns.add(new Btn(X, y, CW, 18, () -> "Move windows (drag them)", () -> Minecraft.getInstance().gui.setScreen(new HudEditScreen())));
                 for (int i = 0; i < 3; i++) {
                     final int id = i;
                     btns.add(new Btn(X, y + 22 * (i + 1), CW, 18, () -> W_NAMES[id] + " window: " + stateName(id), () -> cycleWidget(id)));
                 }
-            } else if (tab == 5) {
+            } else if (tab == 6) {
                 for (int i = 0; i < tierMin.length; i++) {
                     final int ti = i;
                     int ry = y + i * 19;
@@ -698,6 +747,8 @@ public class DawnPay implements ClientModInitializer {
             } else {
                 btns.add(new Btn(X, y, CW, 18, () -> "Menu design: " + MENU_THEMES[menuTheme], () -> { menuTheme = (menuTheme + 1) % MENU_THEMES.length; save(); }));
                 btns.add(new Btn(X, y + 22, CW, 18, () -> "Menu opacity: " + (MENU_ALPHA[menuAlpha] * 100 / 255) + "%", () -> { menuAlpha = (menuAlpha + 1) % MENU_ALPHA.length; save(); }));
+                btns.add(new Btn(X, y + 44, CW, 18, () -> "Payment animations: " + (animOn ? "ON" : "OFF"), () -> { animOn = !animOn; save(); }));
+                btns.add(new Btn(X, y + 66, CW, 18, () -> "Sounds: " + (soundOn ? "ON" : "OFF"), () -> { soundOn = !soundOn; save(); }));
             }
         }
 
@@ -784,21 +835,41 @@ public class DawnPay implements ClientModInitializer {
                 ty += 4;
                 line(g, "/profit reset | add <x> | sub <x>", tx, py + PH - 20, pal[4]);
             } else if (tab == 3) {
+                ty = Y + 24;
+                if (goalAmt > 0) {
+                    float pr = clamp01(profitToday / (float) goalAmt);
+                    rrect(g, tx, ty, CW, 10, 5, argb(0.35f, 0x000000));
+                    if (pr > 0.01f) rrect(g, tx, ty, Math.max(10, (int) (CW * pr)), 10, 5, pal[2]);
+                    String ps = (int) (pr * 100) + "%";
+                    g.text(font, ps, tx + CW / 2 - font.width(ps) / 2, ty + 1, 0xFFFFFFFF, true);
+                    ty += 16;
+                }
+                line(g, "Received today: " + fmt(payToday) + "   (" + statCount + " payments)", tx, ty, pal[1]); ty += 11;
+                line(g, statBiggest > 0 ? "Biggest: " + fmt(statBiggest) + " from " + trunc(statBiggestFrom, 16) : "Biggest: -", tx, ty, pal[0]); ty += 14;
+                line(g, "Top payers today:", tx, ty, pal[0]); ty += 11;
+                List<Map.Entry<String, Long>> top = new ArrayList<>(payerToday.entrySet());
+                top.sort((x1, x2) -> Long.compare(x2.getValue(), x1.getValue()));
+                for (int i = 0; i < Math.min(5, top.size()); i++) {
+                    line(g, (i + 1) + ". " + trunc(top.get(i).getKey(), 16) + "  " + fmt(top.get(i).getValue()), tx, ty, i == 0 ? pal[2] : pal[1]);
+                    ty += 10;
+                }
+                if (top.isEmpty()) line(g, "No payments yet.", tx, ty, pal[4]);
+            } else if (tab == 4) {
                 ty = Y + 28;
                 line(g, "Current streak: " + winstreak, tx, ty, pal[0]); ty += 11;
                 line(g, "Best streak: " + bestStreak, tx, ty, pal[1]); ty += 16;
                 line(g, "/winstreak  - add a win", tx, ty, pal[4]); ty += 11;
                 line(g, "/winstreak destroy  - reset the streak", tx, ty, pal[4]);
-            } else if (tab == 4) {
+            } else if (tab == 5) {
                 ty = Y + 92;
                 line(g, "Each window has its own design.", tx, ty, pal[1]); ty += 11;
                 line(g, "Click a window button to switch; after the last it hides.", tx, ty, pal[4]); ty += 11;
                 line(g, "Editor: first button or /dawnpay hud", tx, ty, pal[4]);
-            } else if (tab == 5) {
+            } else if (tab == 6) {
                 ty = Y + 7 * 19 + 2;
                 line(g, "Exact value: /dawnpay tier <1-7> <amount>", tx, ty, pal[4]);
             } else {
-                ty = Y + 52;
+                ty = Y + 94;
                 line(g, "Payment animation from " + fmt(tierMin[0]) + " (Anims tab)", tx, ty, pal[1]); ty += 16;
                 line(g, "Keys: M = menu, K = /ah (change in Controls)", tx, ty, pal[4]); ty += 11;
                 line(g, "/dawnpay hud | test | min | tier | debug", tx, ty, pal[4]); ty += 11;
@@ -1173,10 +1244,17 @@ public class DawnPay implements ClientModInitializer {
         toasts.removeIf(t -> now - t.start > 5000);
         int ty = 6;
         for (Toast t : toasts) {
+            long age = now - t.start;
             int tw = font.width(t.text);
-            g.fill(w - tw - 12, ty - 2, w - 4, ty + 11, 0xA0102010);
-            g.text(font, "§a" + t.text, w - tw - 8, ty, 0xFFFFFFFF, true);
-            ty += 15;
+            float sl = easeOutBack(clamp01(age / 320f));
+            float fade = age > 4600 ? clamp01((5000 - age) / 400f) : 1f;
+            if (fade < 0.06f) continue;
+            int xo = (int) ((1f - sl) * (tw + 24));
+            int acc = t.text.startsWith("+") ? 0x55FF7A : t.text.startsWith("-") ? 0xFF6B6B : 0xFFD34D;
+            rrect(g, w - tw - 16 + xo, ty - 3, tw + 12, 15, 6, argb(0.62f * fade, 0x000000));
+            rrect(g, w - tw - 16 + xo, ty - 3, 3, 15, 1, argb(fade, acc));
+            g.text(font, t.text, w - tw - 9 + xo, ty + 1, argb(fade, acc), true);
+            ty += 18;
         }
 
         if (gwActive) drawGiveawayHud(g, font, w, h, now);
@@ -1572,7 +1650,7 @@ public class DawnPay implements ClientModInitializer {
         float cx = w / 2f;
         if (!slotLanded) {
             slotLanded = true;
-            Minecraft.getInstance().getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.PLAYER_LEVELUP, 1f));
+            play(SimpleSoundInstance.forUI(SoundEvents.PLAYER_LEVELUP, 1f));
         }
         if (ct < 350) g.fill(0, 0, w, h, argb(0.5f * (1f - ct / 350f), 0xFFFFFF));
         for (int j = 0; j < 8; j++) burst(g, w * (0.12f + 0.76f * rnd(j, 5)), h * (0.1f + 0.6f * rnd(j, 6)), ct - j * 350L, 700 + j, 110f, 34, j % 3 == 0 ? 1 : 0);
@@ -1718,7 +1796,7 @@ public class DawnPay implements ClientModInitializer {
         int base = (int) Math.floor(pos);
         if (base != slotLastIdx && t < slotRoll + 200) {
             slotLastIdx = base;
-            Minecraft.getInstance().getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.EXPERIENCE_ORB_PICKUP, 1.4f + 0.3f * p));
+            play(SimpleSoundInstance.forUI(SoundEvents.EXPERIENCE_ORB_PICKUP, 1.4f + 0.3f * p));
         }
         for (int d = -2; d <= 2; d++) {
             int idx = base + d;
@@ -1745,7 +1823,7 @@ public class DawnPay implements ClientModInitializer {
         if (ct >= 0) {
             if (!slotLanded) {
                 slotLanded = true;
-                Minecraft.getInstance().getSoundManager().play(SimpleSoundInstance.forUI(SoundEvents.PLAYER_LEVELUP, 1f));
+                play(SimpleSoundInstance.forUI(SoundEvents.PLAYER_LEVELUP, 1f));
             }
             if (ct < 350) g.fill(0, 0, w, h, argb(0.5f * (1f - ct / 350f), 0xFFFFFF));
             for (int j = 0; j < 8; j++) burst(g, w * (0.12f + 0.76f * rnd(j, 5)), h * (0.1f + 0.6f * rnd(j, 6)), ct - j * 350L, 700 + j, 110f, 34, j % 3 == 0 ? 1 : 0);
@@ -1931,7 +2009,7 @@ public class DawnPay implements ClientModInitializer {
             long iv = tier == 2 ? 700 : tier == 3 ? 380 : tier == 4 ? 230 : 260;
             float pitch = 0.6f + rnd((int) (t / 50), 3) * 1.2f;
             var sm = Minecraft.getInstance().getSoundManager();
-            sm.play(SimpleSoundInstance.forUI(tier == 4 && (t / iv) % 6 == 0 ? SoundEvents.PLAYER_LEVELUP : SoundEvents.EXPERIENCE_ORB_PICKUP, pitch));
+            play(SimpleSoundInstance.forUI(tier == 4 && (t / iv) % 6 == 0 ? SoundEvents.PLAYER_LEVELUP : SoundEvents.EXPERIENCE_ORB_PICKUP, pitch));
             animSoundNext = t + iv;
         }
         if (tier >= 5) { drawBlackHole(g, font, w, h, t); return; }
@@ -2063,6 +2141,9 @@ public class DawnPay implements ClientModInitializer {
             // older versions stored 100M as default; only trust the stored value from config version 2 on
             if (o.has("v") && o.get("v").getAsInt() >= CONFIG_VERSION && o.has("min")) tierMin[0] = Math.max(1L, o.get("min").getAsLong());
             if (o.has("tiers")) { JsonArray ta = o.getAsJsonArray("tiers"); for (int i = 0; i < tierMin.length && i < ta.size(); i++) tierMin[i] = Math.max(1L, ta.get(i).getAsLong()); }
+            if (o.has("animOn")) animOn = o.get("animOn").getAsBoolean();
+            if (o.has("soundOn")) soundOn = o.get("soundOn").getAsBoolean();
+            if (o.has("goal")) goalAmt = o.get("goal").getAsLong();
             if (o.has("gwMin")) gwMinutes = Math.max(1, o.get("gwMin").getAsInt());
             if (o.has("gwAuto")) gwAuto = o.get("gwAuto").getAsBoolean();
             if (o.has("menuTheme")) menuTheme = Math.max(0, Math.min(MENU_THEMES.length - 1, o.get("menuTheme").getAsInt()));
@@ -2097,7 +2178,7 @@ public class DawnPay implements ClientModInitializer {
             o.addProperty("v", CONFIG_VERSION);
             o.addProperty("ptoday", profitToday); o.addProperty("baseline", baseline); o.addProperty("date", baselineDate); o.addProperty("min", tierMin[0]);
             JsonArray ta = new JsonArray(); for (long v : tierMin) ta.add(v); o.add("tiers", ta); o.addProperty("menuTheme", menuTheme);
-            o.addProperty("gwMin", gwMinutes); o.addProperty("menuAlpha", menuAlpha); o.addProperty("gwMode", gwMode); o.addProperty("twChannel", twChannel); o.addProperty("twOn", twOn); o.addProperty("gwAuto", gwAuto);
+            o.addProperty("gwMin", gwMinutes); o.addProperty("animOn", animOn); o.addProperty("soundOn", soundOn); o.addProperty("goal", goalAmt); o.addProperty("menuAlpha", menuAlpha); o.addProperty("gwMode", gwMode); o.addProperty("twChannel", twChannel); o.addProperty("twOn", twOn); o.addProperty("gwAuto", gwAuto);
             o.addProperty("streak", winstreak); o.addProperty("best", bestStreak);
             o.add("wx", ints(wx)); o.add("wy", ints(wy)); o.add("wth", ints(wth));
             o.add("ws", ints(new int[]{wshow[0] ? 1 : 0, wshow[1] ? 1 : 0, wshow[2] ? 1 : 0}));
