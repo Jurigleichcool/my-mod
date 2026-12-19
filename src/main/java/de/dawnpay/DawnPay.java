@@ -1343,6 +1343,21 @@ public class DawnPay implements ClientModInitializer {
         return img.getRGB(x, y);
     }
 
+    static int smoothTexel(int[][] face, int i, int j, int w, int h, float fu, float fv) {
+        float u = i + fu - 0.5f, v = j + fv - 0.5f;
+        int i0 = (int) Math.floor(u), j0 = (int) Math.floor(v);
+        float tx = u - i0, ty = v - j0, sr = 0f, sg = 0f, sb = 0f, sw = 0f;
+        for (int dj = 0; dj < 2; dj++) for (int di = 0; di < 2; di++) {
+            int ii = Math.max(0, Math.min(w - 1, i0 + di)), jj = Math.max(0, Math.min(h - 1, j0 + dj));
+            int c = face[jj][ii];
+            if ((c >>> 24) < 128) continue;
+            float wt = (di == 0 ? 1f - tx : tx) * (dj == 0 ? 1f - ty : ty);
+            sr += ((c >> 16) & 255) * wt; sg += ((c >> 8) & 255) * wt; sb += (c & 255) * wt; sw += wt;
+        }
+        if (sw <= 0f) return face[j][i];
+        return 0xFF000000 | ((int) (sr / sw) << 16) | ((int) (sg / sw) << 8) | (int) (sb / sw);
+    }
+
     static int shade(int c, float m) {
         int r = Math.min(255, (int) (((c >> 16) & 255) * m)), gg = Math.min(255, (int) (((c >> 8) & 255) * m)), b = Math.min(255, (int) ((c & 255) * m));
         return 0xFF000000 | (r << 16) | (gg << 8) | b;
@@ -1361,6 +1376,8 @@ public class DawnPay implements ClientModInitializer {
 
     static void drawFigure(GuiGraphicsExtractor g, float cx, float feetY, double ang, float S, double phi1, double phi2, Runnable sign) {
         double ca = Math.cos(ang), sa = Math.sin(ang);
+        final int sub = Math.max(1, Math.min(4, (int) Math.ceil(S)));        // each skin pixel is drawn smoothed in sub x sub cells
+        ellipse(g, cx, feetY + 3, 15f * S, 2.6f * S, argb(0.28f, 0x000000));  // soft ground shadow
         float spx = (float) (cx + 5.5 * ca * S), spy = feetY + (10 - 32) * S;     // shoulder
         float epx = spx, epy = feetY + (4 - 32) * S;                                // elbow
         List<Part> order = new ArrayList<>(MODEL);
@@ -1374,11 +1391,14 @@ public class DawnPay implements ClientModInitializer {
             for (int j = 0; j < p.h; j++) for (int i = 0; i < p.w; i++) {
                 int c = face[j][i];
                 if ((c >>> 24) < 128) continue;
-                int x1 = (int) Math.round(cx + ((p.ox + i) * ca + z * sa) * S);
-                int x2 = (int) Math.round(cx + ((p.ox + i + 1) * ca + z * sa) * S);
-                int y1 = (int) Math.round(feetY + (p.oy + j - 32) * S);
-                int y2 = (int) Math.round(feetY + (p.oy + j + 1 - 32) * S);
-                g.fill(Math.min(x1, x2), y1, Math.max(x1, x2), y2, shade(c, 1.0f));
+                for (int sj = 0; sj < sub; sj++) for (int si = 0; si < sub; si++) {
+                    int col = shade(smoothTexel(face, i, j, p.w, p.h, (si + 0.5f) / sub, (sj + 0.5f) / sub), 1.0f);
+                    int x1 = (int) Math.round(cx + ((p.ox + i + (float) si / sub) * ca + z * sa) * S);
+                    int x2 = (int) Math.round(cx + ((p.ox + i + (float) (si + 1) / sub) * ca + z * sa) * S);
+                    int y1 = (int) Math.round(feetY + (p.oy + j + (float) sj / sub - 32) * S);
+                    int y2 = (int) Math.round(feetY + (p.oy + j + (float) (sj + 1) / sub - 32) * S);
+                    g.fill(Math.min(x1, x2), y1, Math.max(x1, x2), y2, col);
+                }
             }
             if (Math.abs(sa) > 0.02) {
                 boolean xMax = sa > 0;
@@ -1387,11 +1407,14 @@ public class DawnPay implements ClientModInitializer {
                 for (int j = 0; j < p.h; j++) for (int k = 0; k < p.d; k++) {
                     int c = side[j][k];
                     if ((c >>> 24) < 128) continue;
-                    int x1 = (int) Math.round(cx + (x * ca + (p.oz + k) * sa) * S);
-                    int x2 = (int) Math.round(cx + (x * ca + (p.oz + k + 1) * sa) * S);
-                    int y1 = (int) Math.round(feetY + (p.oy + j - 32) * S);
-                    int y2 = (int) Math.round(feetY + (p.oy + j + 1 - 32) * S);
-                    g.fill(Math.min(x1, x2), y1, Math.max(x1, x2), y2, shade(c, 0.78f));
+                    for (int sj = 0; sj < sub; sj++) for (int si = 0; si < sub; si++) {
+                        int col = shade(smoothTexel(side, k, j, p.d, p.h, (si + 0.5f) / sub, (sj + 0.5f) / sub), 0.78f);
+                        int x1 = (int) Math.round(cx + (x * ca + (p.oz + k + (float) si / sub) * sa) * S);
+                        int x2 = (int) Math.round(cx + (x * ca + (p.oz + k + (float) (si + 1) / sub) * sa) * S);
+                        int y1 = (int) Math.round(feetY + (p.oy + j + (float) sj / sub - 32) * S);
+                        int y2 = (int) Math.round(feetY + (p.oy + j + (float) (sj + 1) / sub - 32) * S);
+                        g.fill(Math.min(x1, x2), y1, Math.max(x1, x2), y2, col);
+                    }
                 }
             }
             if (p.group == 1) {                                  // sleeve patch so the elbow bend has no gap
@@ -1410,18 +1433,25 @@ public class DawnPay implements ClientModInitializer {
     /** Standing oak sign. Drawn at the top of the sign post. */
     static void drawSign(GuiGraphicsExtractor g, Font font, float cx, float feetY, double ang, float S) {
         String name = animName, amt = fmt(animAmount);
-        int sw = Math.max(84, Math.max(font.width(name), font.width(amt)) + 16);
-        int sh = Math.max(40, sw / 2);
+        float nsc = Math.max(1f, Math.min(1.5f, 110f / Math.max(1, font.width(name))));
+        int sw = Math.max(90, (int) (Math.max(font.width(name) * nsc, font.width(amt)) + 22));
+        int sh = Math.max(44, sw * 11 / 20);
         int sx = (int) (cx + 6 * Math.cos(ang) * S) - sw / 2;
         int sy = (int) (feetY + (-7 - 32) * S) - sh;
-        g.fill(sx + 2, sy + 3, sx + sw + 4, sy + sh + 3, 0x55000000);           // shadow
-        g.fill(sx - 2, sy - 2, sx + sw + 2, sy + sh + 2, 0xFF5E4527);           // dark oak outline
-        g.fill(sx, sy, sx + sw, sy + sh, 0xFFB8945F);                           // oak planks
-        for (int ly = sy + sh / 4; ly < sy + sh - 2; ly += sh / 4) g.fill(sx, ly, sx + sw, ly + 1, 0x30000000);   // plank lines
-        g.fill(sx, sy, sx + sw, sy + 1, 0x40FFFFFF);                            // light top edge
-        g.fill(sx, sy + sh - 2, sx + sw, sy + sh, 0xFFA07C4C);                  // darker bottom edge
-        g.text(font, name, sx + (sw - font.width(name)) / 2, sy + sh / 2 - 10, 0xFF000000, false);
-        g.text(font, amt, sx + (sw - font.width(amt)) / 2, sy + sh / 2 + 2, 0xFF000000, false);
+        rrect(g, sx - 1, sy + 4, sw + 4, sh, 7, 0x55000000);                    // soft shadow
+        rrect(g, sx - 3, sy - 3, sw + 6, sh + 6, 8, 0xFF5E4527);                // dark oak outline
+        rrect(g, sx, sy, sw, sh, 6, 0xFFB8945F);                                // oak planks
+        for (int ly = sy + sh / 4; ly < sy + sh - 3; ly += sh / 4) g.fill(sx + 4, ly, sx + sw - 4, ly + 1, 0x26000000);   // plank lines
+        rrect(g, sx + 3, sy + 2, sw - 6, 3, 2, 0x55FFFFFF);                     // light top edge
+        dot(g, sx + 6, sy + 6, 1.6f, 0xFF4A3820);                               // nails
+        dot(g, sx + sw - 6, sy + 6, 1.6f, 0xFF4A3820);
+        var m = g.pose();
+        m.pushMatrix();
+        m.translate(sx + sw / 2f, sy + sh / 2f - 12f);
+        m.scale(nsc, nsc);
+        g.text(font, name, -font.width(name) / 2, 0, 0xFF1A1208, false);
+        m.popMatrix();
+        g.text(font, amt, sx + (sw - font.width(amt)) / 2, sy + sh / 2 + 4, 0xFF3A2A12, false);
     }
 
     // ----- animation helpers (stateless: everything is computed from the time t) -----
@@ -1956,6 +1986,10 @@ public class DawnPay implements ClientModInitializer {
         double wv = t / (tier >= 3 ? 150.0 : 260.0);
         double phi1 = Math.sin(wv) * (tier >= 3 ? 0.25 : 0.12);
         double phi2 = Math.sin(wv + 0.9) * (tier >= 3 ? 0.8 : 0.5);
+        if (tier >= 1) {                                       // soft glow behind the figure
+            dot(g, cx, feetY - 16f * S, 40f * S, argb(0.07f * k, hue(t / 2000f)));
+            dot(g, cx, feetY - 16f * S, 27f * S, argb(0.09f * k, 0xFFE9A0));
+        }
         drawFigure(g, cx, feetY, ang, S, phi1, phi2, () -> drawSign(g, font, cx, feetY, ang, S));
 
         // shockwave rings
