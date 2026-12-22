@@ -178,7 +178,7 @@ public class DawnPay implements ClientModInitializer {
                 .then(ClientCommands.literal("mode").then(ClientCommands.argument("mode", StringArgumentType.word()).executes(c -> {
                     String m = StringArgumentType.getString(c, "mode").toLowerCase();
                     gwMode = gwModeByName(m); save();
-                    return fb(c, "Giveaway animation: " + GW_MODES[gwMode] + "   (slot | coinflip | royale | horse | boat | rocket | duck | tug | wheel | balloon | meteor | tnt)"); })))
+                    return fb(c, "Giveaway animation: " + GW_MODES[gwMode] + "   (slot | coinflip | royale | horse | boat | rocket | duck | tug | wheel | balloon | meteor | tnt | car | snail | elytra | creeper | lava | chess)"); })))
                 .then(ClientCommands.literal("twitch")
                     .then(ClientCommands.literal("off").executes(c -> { twStop(); save(); return fb(c, "Twitch chat disconnected."); }))
                     .then(ClientCommands.argument("channel", StringArgumentType.word()).executes(c -> {
@@ -249,7 +249,7 @@ public class DawnPay implements ClientModInitializer {
     static final ArrayDeque<String> gwHistory = new ArrayDeque<>();
     static long slotTotal = 10000, slotRoll = 5800;
     static int gwMode = 0, slotMode = 0;
-    static final String[] GW_MODES = {"Slot machine", "Coinflip", "Battle royale", "Horse race", "Boat race", "Rocket race", "Duck race", "Tug of war", "Fortune wheel", "Balloon pop", "Meteor rain", "TNT blast"};
+    static final String[] GW_MODES = {"Slot machine", "Coinflip", "Battle royale", "Horse race", "Boat race", "Rocket race", "Duck race", "Tug of war", "Fortune wheel", "Balloon pop", "Meteor rain", "TNT blast", "Car race", "Snail race", "Elytra race", "Creeper blast", "Lava floor", "Chess duel"};
     static final String[] GW_DESC = {
         "A slot machine rolls through all names.",
         "Knockout bracket, 1 vs 1 coin flips.",
@@ -262,11 +262,19 @@ public class DawnPay implements ClientModInitializer {
         "Spin the wheel, the pointer picks.",
         "Balloons pop one by one, last one wins.",
         "Meteors crash down, last name stands.",
-        "TNT blocks blow up, last one survives."};
-    static final String[] RACE_TITLES = {"HORSE RACE", "BOAT RACE", "ROCKET RACE", "DUCK RACE"};
+        "TNT blocks blow up, last one survives.",
+        "Cars race along the road.",
+        "Snails crawl, slowly but surely.",
+        "Elytra gliders fly to the finish.",
+        "Creepers hiss and blow up, one stays.",
+        "Lava rises, the last name survives.",
+        "Real chess game between two entrants."};
+    static final String[] RACE_TITLES = {"HORSE RACE", "BOAT RACE", "ROCKET RACE", "DUCK RACE", "CAR RACE", "SNAIL RACE", "ELYTRA RACE"};
+    static boolean isElimMode(int m) { return m == 2 || (m >= 9 && m <= 11) || m == 15 || m == 16; }
+    static boolean isRaceMode(int m) { return (m >= 3 && m <= 6) || (m >= 12 && m <= 14); }
     static int gwModeByName(String m) {
         m = m.toLowerCase();
-        String[] keys = {"slot", "coin", "roy", "hor", "boa", "roc", "duc", "tug", "whe", "bal", "met", "tnt"};
+        String[] keys = {"slot", "coin", "roy", "hor", "boa", "roc", "duc", "tug", "whe", "bal", "met", "tnt", "car", "sna", "ely", "cre", "lav", "che"};
         for (int i = 0; i < keys.length; i++) if (m.startsWith(keys[i])) return i;
         if (m.startsWith("bat")) return 2;
         if (m.startsWith("for")) return 8;
@@ -402,6 +410,7 @@ public class DawnPay implements ClientModInitializer {
         if (name.equalsIgnoreCase(me) || name.equalsIgnoreCase("you") || name.equalsIgnoreCase("me")) return false;
         for (String e : gwEntrants) if (e.equalsIgnoreCase(name)) return false;
         gwEntrants.add(name);
+        skinRequest(name);
         info("Giveaway entry: " + name + " (" + gwEntrants.size() + ")");
         return true;
     }
@@ -409,7 +418,8 @@ public class DawnPay implements ClientModInitializer {
     static void testGiveaway() {
         if (gwActive) { info("Stop the running giveaway first"); return; }
         gwEntrants.clear();
-        for (String n : new String[]{"Steve", "Alex", "Notch", "Herobrine", "Jeb", "Dream", "Technoblade", "Ender", "Creeper", "Zombie"}) gwEntrants.add(n);
+        for (String n : new String[]{"Notch", "jeb_", "Dream", "Technoblade", "Dinnerbone", "Grian", "Mumbo", "Skeppy", "Sapnap", "GeorgeNotFound", "Karl", "Quackity", "Tubbo", "Ranboo", "Fundy", "Punz", "Awesamdude", "Ph1LzA", "WilburSoot", "Philza"}) gwEntrants.add(n);
+        for (int i = 21; i <= 30; i++) gwEntrants.add("Player" + i);
         finishGiveaway();
         gwEntrants.clear();
     }
@@ -470,7 +480,7 @@ public class DawnPay implements ClientModInitializer {
         others.remove(win);
         Collections.shuffle(others, RNG);
         raceNames.add(win);
-        for (int i = 0; i < others.size() && raceNames.size() < 8; i++) raceNames.add(others.get(i));
+        for (int i = 0; i < others.size() && raceNames.size() < 12; i++) raceNames.add(others.get(i));
         Collections.shuffle(raceNames, RNG);
         int n = raceNames.size();
         raceT = new double[n]; racePh = new double[n];
@@ -562,9 +572,11 @@ public class DawnPay implements ClientModInitializer {
         slotMode = gwMode;
         slotRoll = 5800;
         if (slotMode == 1 || slotMode == 7) setupCoinflip(names, win);
-        else if (slotMode == 2 || slotMode >= 9) setupRoyale(names, win);
+        else if (isElimMode(slotMode)) setupRoyale(names, win);
         else if (slotMode == 8) setupWheel(names, win);
-        else if (slotMode >= 3) setupRace(names, win);
+        else if (slotMode == 17) setupChess(names, win);
+        else if (isRaceMode(slotMode)) setupRace(names, win);
+        for (String nn : names) skinRequest(nn);
         slotTotal = slotRoll + 4500;
         slotStart = System.currentTimeMillis(); slotLastIdx = -1; slotLanded = false; slotActive = true;
         gwLast = win + " won " + gwPrize;
@@ -771,13 +783,13 @@ public class DawnPay implements ClientModInitializer {
                 int gcols = 3, gbw = (CW - 8) / 3;
                 for (int i = 0; i < GW_MODES.length; i++) {
                     final int mi = i;
-                    Btn gb = new Btn(X + (i % gcols) * (gbw + 4), y + (i / gcols) * 20, gbw, 17, () -> GW_MODES[mi], () -> { gwMode = mi; save(); build(); });
+                    Btn gb = new Btn(X + (i % gcols) * (gbw + 4), y + (i / gcols) * 19, gbw, 16, () -> GW_MODES[mi], () -> { gwMode = mi; save(); build(); });
                     gb.active = gwMode == i;
                     btns.add(gb);
                 }
                 int hw2 = (CW - 4) / 2;
-                btns.add(new Btn(X, y + 120, hw2, 18, () -> "Test this game", () -> { Minecraft.getInstance().gui.setScreen(null); testGiveaway(); }));
-                btns.add(new Btn(X + hw2 + 4, y + 120, hw2, 18, () -> gwActive ? "Restart (held item)" : "Start (held item)", MenuScreen::gwStartHeld));
+                btns.add(new Btn(X, y + 146, hw2, 18, () -> "Test this game", () -> { Minecraft.getInstance().gui.setScreen(null); testGiveaway(); }));
+                btns.add(new Btn(X + hw2 + 4, y + 146, hw2, 18, () -> gwActive ? "Restart (held item)" : "Start (held item)", MenuScreen::gwStartHeld));
             } else if (tab == 3) {
                 btns.add(new Btn(X, y, CW, 18, () -> "Reset profit to 0", MenuScreen::resetP));
             } else if (tab == 4) {
@@ -877,10 +889,9 @@ public class DawnPay implements ClientModInitializer {
                 for (String e : gwEntrants) { if (sb.length() > 0) sb.append(", "); sb.append(e); }
                 line(g, sb.length() == 0 ? "Entrants: -" : "Entrants: " + trunc(sb.toString(), 42), tx, ty, pal[1]);
             } else if (tab == 2) {
-                ty = Y + 86;
+                ty = Y + 118;
                 line(g, "Selected: " + GW_MODES[gwMode], tx, ty, pal[2]); ty += 11;
-                line(g, GW_DESC[gwMode], tx, ty, pal[1]); ty += 11;
-                line(g, "The winner is always drawn fairly first.", tx, ty, pal[4]);
+                line(g, GW_DESC[gwMode], tx, ty, pal[1]);
             } else if (tab == 3) {
                 ty = Y + 28;
                 long diff = todayProfit();
@@ -1712,10 +1723,13 @@ public class DawnPay implements ClientModInitializer {
         if (t < slotRoll) {
             if (slotMode == 1) drawCoinflip(g, font, w, h, t, k);
             else if (slotMode == 2) drawRoyale(g, font, w, h, t, k);
-            else if (slotMode <= 6) drawRace(g, font, w, h, t, k, slotMode - 3);
+            else if (slotMode >= 3 && slotMode <= 6) drawRace(g, font, w, h, t, k, slotMode - 3);
             else if (slotMode == 7) drawTug(g, font, w, h, t, k);
             else if (slotMode == 8) drawWheel(g, font, w, h, t, k);
-            else drawElim(g, font, w, h, t, k, slotMode - 9);
+            else if (slotMode >= 9 && slotMode <= 11) drawElim(g, font, w, h, t, k, slotMode - 9);
+            else if (slotMode >= 12 && slotMode <= 14) drawRace(g, font, w, h, t, k, slotMode - 8);
+            else if (slotMode == 15 || slotMode == 16) drawElim(g, font, w, h, t, k, slotMode - 12);
+            else drawChess(g, font, w, h, t, k);
         } else drawWinnerFx(g, font, w, h, t, k);
     }
 
@@ -1736,6 +1750,7 @@ public class DawnPay implements ClientModInitializer {
         }
         float pop = Math.max(0.05f, easeOutBack(clamp01(ct / 600f)));
         float ty = h * 0.34f;
+        face(g, slotWinner, cx, ty - 30f, (int) (30 * pop));
         bigText(g, font, "WINNER!", cx, ty, 3f * pop, 0xFFFFD34D);
         rainbowText(g, font, slotWinner, cx, ty + 34f, Math.max(0.1f, fit(font, slotWinner, 5f * pop, w * 0.9f)), t);
         String pz = "Prize: " + trunc(slotPrize, 40);
@@ -1777,6 +1792,8 @@ public class DawnPay implements ClientModInitializer {
         }
         boolean shown = p > 0.82f;
         float sx = w * 0.27f;
+        face(g, mt[0], cx - sx, cy - 30f, 20);
+        face(g, mt[1], cx + sx, cy - 30f, 20);
         float sa = fit(font, mt[0], 2.2f, w * 0.22f), sb = fit(font, mt[1], 2.2f, w * 0.22f);
         bigText(g, font, mt[0], cx - sx, cy - 4f * sa, sa, shown ? (bWins ? argb(0.35f, 0xFFFFFF) : 0xFFFFD34D) : 0xFFFFFFFF);
         bigText(g, font, mt[1], cx + sx, cy - 4f * sb, sb, shown ? (bWins ? 0xFFFFD34D : argb(0.35f, 0xFFFFFF)) : 0xFFFFFFFF);
@@ -1798,7 +1815,7 @@ public class DawnPay implements ClientModInitializer {
         dot(g, x + 9, y - 5, 3.6f, body);
         ellipse(g, x + 13, y - 4, 3.5f, 2f, body);
         dot(g, x - 10, y - 1, 2.6f, 0xFF2A1A10);
-        dot(g, x + 1, y - 8, 3f, 0xFFF2D6B3);
+        face(g, spriteName, x + 1, y - 11, 9);
         g.fill((int) x + 10, (int) y - 7, (int) x + 11, (int) y - 6, 0xFF000000);
     }
 
@@ -1806,8 +1823,9 @@ public class DawnPay implements ClientModInitializer {
         float y = y0 + (float) Math.sin(t / 200.0 + x * 0.05) * 1.3f;
         rrect(g, (int) x - 13, (int) y - 1, 26, 7, 3, 0xFF7A4A2A);
         rrect(g, (int) x - 12, (int) y - 1, 24, 3, 1, 0xFF000000 | rgb);
-        g.fill((int) x, (int) y - 16, (int) x + 1, (int) y - 1, 0xFFDDDDDD);
-        for (int r = 0; r < 12; r++) g.fill((int) x + 2, (int) y - 15 + r, (int) x + 3 + (int) (r * 0.9f), (int) y - 14 + r, 0xFFF4F4F4);
+        face(g, spriteName, x - 5, y - 8, 9);
+        g.fill((int) x + 3, (int) y - 16, (int) x + 4, (int) y - 1, 0xFFDDDDDD);
+        for (int r = 0; r < 12; r++) g.fill((int) x + 5, (int) y - 15 + r, (int) x + 6 + (int) (r * 0.9f), (int) y - 14 + r, 0xFFF4F4F4);
         for (int i = 0; i < 4; i++) dot(g, x - 14 - i * 5, y + 6 + (float) Math.sin(t / 150.0 + i) * 1.2f, 1.9f - i * 0.4f, argb(0.5f, 0xFFFFFF));
     }
 
@@ -1828,7 +1846,7 @@ public class DawnPay implements ClientModInitializer {
         }
         for (int i = 0; i < n; i++) {
             float ly = y0 + i * laneH;
-            int lc = kind == 1 ? ((i & 1) == 0 ? 0x1E5A8A : 0x24699E) : kind == 2 ? ((i & 1) == 0 ? 0x1A1F3A : 0x232A4A) : kind == 3 ? ((i & 1) == 0 ? 0x2A6A8A : 0x327A9C) : ((i & 1) == 0 ? 0x3A5A2A : 0x4A6A34);
+            int lc = kind == 4 ? ((i & 1) == 0 ? 0x3A3A44 : 0x46464F) : kind == 5 ? ((i & 1) == 0 ? 0x4A6A2A : 0x58783A) : kind == 6 ? ((i & 1) == 0 ? 0x2A4A7A : 0x335A8C) : kind == 1 ? ((i & 1) == 0 ? 0x1E5A8A : 0x24699E) : kind == 2 ? ((i & 1) == 0 ? 0x1A1F3A : 0x232A4A) : kind == 3 ? ((i & 1) == 0 ? 0x2A6A8A : 0x327A9C) : ((i & 1) == 0 ? 0x3A5A2A : 0x4A6A34);
             rrect(g, (int) ax0 - 10, (int) ly, (int) (ax1 - ax0) + 24, (int) laneH - 3, 7, argb(0.55f * k, lc));
         }
         // finish line (checkered)
@@ -1845,9 +1863,13 @@ public class DawnPay implements ClientModInitializer {
             int rgb = hue(i / (float) Math.max(1, n));
             String nm = trunc(raceNames.get(i), 10);
             g.text(font, nm, (int) (ax0 - 14 - font.width(nm)), (int) ly - 4, 0xFFFFFFFF, true);
+            spriteName = raceNames.get(i);
             if (kind == 1) drawBoat(g, x, ly + 2f, rgb, t);
             else if (kind == 2) drawRocket(g, x, ly + 2f, rgb, t, u > 0 && u < 1);
             else if (kind == 3) drawDuck(g, x, ly + 2f, rgb, t);
+            else if (kind == 4) drawCar(g, x, ly + 2f, rgb, t);
+            else if (kind == 5) drawSnail(g, x, ly + 2f, rgb, t);
+            else if (kind == 6) drawElytra(g, x, ly + 1f, rgb, t);
             else {
                 if (u > 0 && u < 1) for (int q = 0; q < 3; q++) dot(g, x - 14 - q * 5, ly + 8 - q, 2.2f - q * 0.5f, argb(0.4f, 0xC8B89A));
                 drawHorse(g, x, ly, rgb, rt / 70.0 + i);
@@ -1865,6 +1887,287 @@ public class DawnPay implements ClientModInitializer {
         }
     }
 
+    // ===== skins of other players (downloaded from Mojang in the background) =====
+    static final java.util.concurrent.ConcurrentHashMap<String, BufferedImage> skinImg = new java.util.concurrent.ConcurrentHashMap<>();
+    static final Set<String> skinSeen = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    static final java.util.concurrent.ExecutorService skinPool = java.util.concurrent.Executors.newFixedThreadPool(3, r -> { Thread th = new Thread(r, "dawnpay-skin"); th.setDaemon(true); return th; });
+    static String spriteName = "";
+
+    static String httpGet(String url) throws Exception {
+        java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+        c.setConnectTimeout(6000); c.setReadTimeout(8000);
+        c.setRequestProperty("User-Agent", "DawnPay");
+        if (c.getResponseCode() != 200) return null;
+        try (java.io.InputStream in = c.getInputStream()) { return new String(in.readAllBytes(), java.nio.charset.StandardCharsets.UTF_8); }
+    }
+
+    static void skinRequest(String name) {
+        if (name == null || !name.matches("[A-Za-z0-9_]{1,16}")) return;
+        String key = name.toLowerCase(Locale.ROOT);
+        if (!skinSeen.add(key)) return;
+        skinPool.execute(() -> {
+            try {
+                String a = httpGet("https://api.mojang.com/users/profiles/minecraft/" + name);
+                if (a == null) return;
+                String id = JsonParser.parseString(a).getAsJsonObject().get("id").getAsString();
+                String b = httpGet("https://sessionserver.mojang.com/session/minecraft/profile/" + id);
+                if (b == null) return;
+                String val = JsonParser.parseString(b).getAsJsonObject().getAsJsonArray("properties").get(0).getAsJsonObject().get("value").getAsString();
+                String json = new String(Base64.getDecoder().decode(val), java.nio.charset.StandardCharsets.UTF_8);
+                String url = JsonParser.parseString(json).getAsJsonObject().getAsJsonObject("textures").getAsJsonObject("SKIN").get("url").getAsString();
+                java.net.HttpURLConnection c = (java.net.HttpURLConnection) new java.net.URL(url).openConnection();
+                c.setConnectTimeout(6000); c.setReadTimeout(8000);
+                try (java.io.InputStream in = c.getInputStream()) {
+                    BufferedImage img = ImageIO.read(in);
+                    if (img != null && img.getWidth() >= 64 && img.getHeight() >= 16) skinImg.put(key, img);
+                }
+            } catch (Throwable ignored) { }
+        });
+    }
+
+    /** Draws the head (face + hat layer) of a player, centred at cx/cy, size x size pixels. Shows a coloured square until the skin is loaded. */
+    static void face(GuiGraphicsExtractor g, String name, float cx, float cy, int size) {
+        if (size < 3) return;
+        int x0 = (int) (cx - size / 2f), y0 = (int) (cy - size / 2f);
+        BufferedImage img = name == null ? null : skinImg.get(name.toLowerCase(Locale.ROOT));
+        if (img == null) {
+            if (name != null) skinRequest(name);
+            int c = 0xFF000000 | hue((name == null ? 0 : Math.floorMod(name.hashCode(), 360)) / 360f);
+            g.fill(x0 - 1, y0 - 1, x0 + size + 1, y0 + size + 1, 0xFF101010);
+            g.fill(x0, y0, x0 + size, y0 + size, (c & 0xFFFFFF) | 0xFF000000);
+            return;
+        }
+        g.fill(x0 - 1, y0 - 1, x0 + size + 1, y0 + size + 1, 0xFF101010);
+        float ps = size / 8f;
+        for (int j = 0; j < 8; j++) for (int i = 0; i < 8; i++) {
+            int px = x0 + (int) (i * ps), py = y0 + (int) (j * ps);
+            int qx = x0 + (int) ((i + 1) * ps), qy = y0 + (int) ((j + 1) * ps);
+            int c = img.getRGB(8 + i, 8 + j);
+            g.fill(px, py, qx, qy, c | 0xFF000000);
+            if (img.getWidth() >= 64 && img.getHeight() >= 16) {
+                int hc = img.getRGB(40 + i, 8 + j);
+                if ((hc >>> 24) >= 128) g.fill(px, py, qx, qy, hc | 0xFF000000);
+            }
+        }
+    }
+
+    // ===== chess (full rules except castling and en passant; pawns promote to queens) =====
+    static int[] chMoves = new int[0];
+    static int chPlies = 0, chTick = -1;
+    static boolean chMate = false, chWinnerWhite = true;
+    static String chWhite = "", chBlack = "";
+    static long chPace = 300;
+    static final int[] CH_VAL = {0, 1, 3, 3, 5, 9, 0};
+    static final int[] KN = {-17, -15, -10, -6, 6, 10, 15, 17};
+
+    static int[] chStart() {
+        int[] b = new int[64];
+        int[] back = {4, 2, 3, 5, 6, 3, 2, 4};
+        for (int c = 0; c < 8; c++) { b[c] = -back[c]; b[8 + c] = -1; b[48 + c] = 1; b[56 + c] = back[c]; }
+        return b;
+    }
+
+    static void chPseudo(int[] b, int side, List<int[]> out) {
+        for (int sq = 0; sq < 64; sq++) {
+            int p = b[sq];
+            if (p == 0 || (p > 0) != (side > 0)) continue;
+            int r = sq / 8, c = sq % 8, ap = Math.abs(p);
+            if (ap == 1) {
+                int dr = side > 0 ? -1 : 1, nr = r + dr;
+                if (nr < 0 || nr > 7) continue;
+                if (b[nr * 8 + c] == 0) {
+                    out.add(new int[]{sq, nr * 8 + c});
+                    int sr = side > 0 ? 6 : 1;
+                    if (r == sr && b[(r + 2 * dr) * 8 + c] == 0) out.add(new int[]{sq, (r + 2 * dr) * 8 + c});
+                }
+                for (int dc = -1; dc <= 1; dc += 2) {
+                    int nc = c + dc;
+                    if (nc < 0 || nc > 7) continue;
+                    int t2 = b[nr * 8 + nc];
+                    if (t2 != 0 && (t2 > 0) != (side > 0)) out.add(new int[]{sq, nr * 8 + nc});
+                }
+            } else if (ap == 2) {
+                int[][] d = {{-2, -1}, {-2, 1}, {-1, -2}, {-1, 2}, {1, -2}, {1, 2}, {2, -1}, {2, 1}};
+                for (int[] q : d) {
+                    int nr = r + q[0], nc = c + q[1];
+                    if (nr < 0 || nr > 7 || nc < 0 || nc > 7) continue;
+                    int t2 = b[nr * 8 + nc];
+                    if (t2 == 0 || (t2 > 0) != (side > 0)) out.add(new int[]{sq, nr * 8 + nc});
+                }
+            } else if (ap == 6) {
+                for (int dr = -1; dr <= 1; dr++) for (int dc = -1; dc <= 1; dc++) {
+                    if (dr == 0 && dc == 0) continue;
+                    int nr = r + dr, nc = c + dc;
+                    if (nr < 0 || nr > 7 || nc < 0 || nc > 7) continue;
+                    int t2 = b[nr * 8 + nc];
+                    if (t2 == 0 || (t2 > 0) != (side > 0)) out.add(new int[]{sq, nr * 8 + nc});
+                }
+            } else {
+                int[][] dirs = ap == 3 ? new int[][]{{-1, -1}, {-1, 1}, {1, -1}, {1, 1}} : ap == 4 ? new int[][]{{-1, 0}, {1, 0}, {0, -1}, {0, 1}} : new int[][]{{-1, -1}, {-1, 1}, {1, -1}, {1, 1}, {-1, 0}, {1, 0}, {0, -1}, {0, 1}};
+                for (int[] q : dirs) {
+                    int nr = r + q[0], nc = c + q[1];
+                    while (nr >= 0 && nr < 8 && nc >= 0 && nc < 8) {
+                        int t2 = b[nr * 8 + nc];
+                        if (t2 == 0) out.add(new int[]{sq, nr * 8 + nc});
+                        else { if ((t2 > 0) != (side > 0)) out.add(new int[]{sq, nr * 8 + nc}); break; }
+                        nr += q[0]; nc += q[1];
+                    }
+                }
+            }
+        }
+    }
+
+    static void chApply(int[] b, int from, int to) {
+        int p = b[from];
+        if (Math.abs(p) == 1 && (to / 8 == 0 || to / 8 == 7)) p = 5 * (p > 0 ? 1 : -1);
+        b[to] = p; b[from] = 0;
+    }
+
+    static boolean chInCheck(int[] b, int side) {
+        int king = -1;
+        for (int i = 0; i < 64; i++) if (b[i] == 6 * side) { king = i; break; }
+        if (king < 0) return true;
+        List<int[]> l = new ArrayList<>();
+        chPseudo(b, -side, l);
+        for (int[] m : l) if (m[1] == king) return true;
+        return false;
+    }
+
+    static List<int[]> chLegal(int[] b, int side) {
+        List<int[]> ps = new ArrayList<>(), out = new ArrayList<>();
+        chPseudo(b, side, ps);
+        for (int[] m : ps) {
+            int[] c = b.clone();
+            chApply(c, m[0], m[1]);
+            if (!chInCheck(c, side)) out.add(m);
+        }
+        return out;
+    }
+
+    static int chMat(int[] b, int side) {
+        int s2 = 0;
+        for (int v : b) if (v != 0) s2 += (v > 0 ? 1 : -1) * CH_VAL[Math.abs(v)];
+        return s2 * side;
+    }
+
+    static int[] chSmart(int[] b, int side) {
+        List<int[]> ms = chLegal(b, side);
+        int[] best = null; double bs = -1e9;
+        for (int[] m : ms) {
+            int[] c = b.clone();
+            chApply(c, m[0], m[1]);
+            List<int[]> rep = chLegal(c, -side);
+            double sc;
+            if (rep.isEmpty()) sc = chInCheck(c, -side) ? 1000 : -50;
+            else {
+                double worst = 1e9;
+                for (int[] r : rep) {
+                    int[] c2 = c.clone();
+                    chApply(c2, r[0], r[1]);
+                    worst = Math.min(worst, chMat(c2, side));
+                }
+                sc = worst;
+                if (chInCheck(c, -side)) sc += 0.3;
+            }
+            sc += RNG.nextDouble() * 0.4;
+            if (sc > bs) { bs = sc; best = m; }
+        }
+        return best;
+    }
+
+    static void setupChess(List<String> names, String win) {
+        List<String> others = new ArrayList<>(names);
+        others.remove(win);
+        String opp = others.isEmpty() ? "Bot" : others.get(RNG.nextInt(others.size()));
+        chWinnerWhite = RNG.nextBoolean();
+        chWhite = chWinnerWhite ? win : opp; chBlack = chWinnerWhite ? opp : win;
+        int[] best = null; int bestN = 0; boolean bestMate = false;
+        for (int attempt = 0; attempt < 6; attempt++) {
+            int[] b = chStart();
+            int[] mv = new int[300];
+            int n = 0; boolean mate = false, ok = false;
+            int side = 1;
+            while (n < 150) {
+                boolean winnerMoves = (side > 0) == chWinnerWhite;
+                List<int[]> legal = chLegal(b, side);
+                if (legal.isEmpty()) { mate = chInCheck(b, side); ok = mate && !winnerMoves; break; }
+                int[] m = winnerMoves ? chSmart(b, side) : legal.get(RNG.nextInt(legal.size()));
+                mv[n * 2] = m[0]; mv[n * 2 + 1] = m[1]; n++;
+                chApply(b, m[0], m[1]);
+                side = -side;
+                int wside = chWinnerWhite ? 1 : -1;
+                if (n >= 36 && chMat(b, wside) >= 6) { ok = true; break; }
+            }
+            if (n >= 150) ok = true;
+            best = mv; bestN = n; bestMate = mate && ok;
+            if (ok) break;
+        }
+        chMoves = best; chPlies = bestN; chMate = bestMate; chTick = -1;
+        chPace = Math.max(130, Math.min(380, 16000 / Math.max(1, chPlies)));
+        slotRoll = 1300 + chPlies * chPace + 1400;
+    }
+
+    static void drawChess(GuiGraphicsExtractor g, Font font, int w, int h, long t, float k) {
+        float cx = w / 2f;
+        bigText(g, font, "CHESS DUEL", cx, h * 0.04f, fit(font, "CHESS DUEL", 3f, w * 0.8f), 0xFFFFD34D);
+        int sq = Math.max(10, (int) (Math.min(h * 0.62f, w * 0.5f) / 8f));
+        int bx = (w - sq * 8) / 2, by = (int) (h * 0.2f);
+        long mt = t - 1300;
+        int done = mt < 0 ? 0 : (int) Math.min(chPlies, mt / chPace);
+        float frac = (mt < 0 || done >= chPlies) ? 0f : (mt % chPace) / (float) chPace;
+        int[] b = chStart();
+        for (int i = 0; i < done; i++) chApply(b, chMoves[i * 2], chMoves[i * 2 + 1]);
+        if (done != chTick) { chTick = done; if (done > 0 && done <= chPlies) play(SimpleSoundInstance.forUI(SoundEvents.EXPERIENCE_ORB_PICKUP, 0.7f)); }
+        rrect(g, bx - 4, by - 4, sq * 8 + 8, sq * 8 + 8, 6, argb(k, 0x2A1A0E));
+        for (int r = 0; r < 8; r++) for (int c = 0; c < 8; c++) g.fill(bx + c * sq, by + r * sq, bx + c * sq + sq, by + r * sq + sq, ((r + c) & 1) == 0 ? 0xFFE8D8B0 : 0xFFB58863);
+        if (done > 0) {
+            int lf = chMoves[(done - 1) * 2], lt = chMoves[(done - 1) * 2 + 1];
+            g.fill(bx + lf % 8 * sq, by + lf / 8 * sq, bx + lf % 8 * sq + sq, by + lf / 8 * sq + sq, 0x66FFE040);
+            g.fill(bx + lt % 8 * sq, by + lt / 8 * sq, bx + lt % 8 * sq + sq, by + lt / 8 * sq + sq, 0x66FFE040);
+        }
+        int movFrom = -1, movTo = -1;
+        if (done < chPlies && mt >= 0) { movFrom = chMoves[done * 2]; movTo = chMoves[done * 2 + 1]; }
+        String letters = "PNBRQK";
+        float r0 = sq * 0.42f;
+        for (int i = 0; i < 64; i++) {
+            int p = b[i];
+            if (p == 0 || i == movFrom) continue;
+            float px = bx + i % 8 * sq + sq / 2f, py = by + i / 8 * sq + sq / 2f;
+            drawChessPiece(g, font, p, px, py, r0, letters);
+        }
+        if (movFrom >= 0) {
+            float fx = bx + movFrom % 8 * sq + sq / 2f, fy = by + movFrom / 8 * sq + sq / 2f;
+            float tx2 = bx + movTo % 8 * sq + sq / 2f, ty2 = by + movTo / 8 * sq + sq / 2f;
+            float e = frac * frac * (3f - 2f * frac);
+            drawChessPiece(g, font, b[movFrom], fx + (tx2 - fx) * e, fy + (ty2 - fy) * e - (float) Math.sin(frac * Math.PI) * sq * 0.3f, r0, letters);
+        }
+        boolean whiteToMove = done % 2 == 0;
+        boolean over = mt >= 0 && done >= chPlies;
+        String[] nm = {chWhite, chBlack};
+        for (int s2 = 0; s2 < 2; s2++) {
+            float px = s2 == 0 ? bx - 38f : bx + sq * 8 + 38f;
+            boolean turn = !over && (s2 == 0) == whiteToMove;
+            boolean winnerSide = (s2 == 0) == chWinnerWhite;
+            rrect(g, (int) px - 32, by, 64, 58, 7, argb(0.55f * k, turn ? 0x3A3A10 : 0x101820));
+            face(g, nm[s2], px, by + 18, 24);
+            String sn = trunc(nm[s2], 10);
+            g.text(font, sn, (int) (px - font.width(sn) / 2f), by + 34, over && winnerSide ? 0xFFFFD34D : 0xFFFFFFFF, true);
+            String side2 = s2 == 0 ? "White" : "Black";
+            g.text(font, side2, (int) (px - font.width(side2) / 2f), by + 45, turn ? 0xFFFFD34D : 0xFFA0A0A0, true);
+        }
+        String st = over ? (chMate ? "CHECKMATE!" : (chWinnerWhite ? chBlack : chWhite) + " resigns") : "Move " + (done + 1);
+        bigText(g, font, st, cx, by + sq * 8 + 12f, fit(font, st, over ? 2.2f : 1.4f, w * 0.7f), over ? 0xFFFF6A6A : 0xFFFFFFFF);
+    }
+
+    static void drawChessPiece(GuiGraphicsExtractor g, Font font, int p, float x, float y, float r, String letters) {
+        boolean white = p > 0;
+        dot(g, x, y + 1f, r + 1.5f, argb(0.35f, 0x000000));
+        dot(g, x, y, r + 1f, white ? 0xFF202020 : 0xFFE0E0E0);
+        dot(g, x, y, r, white ? 0xFFF4F4F4 : 0xFF2A2A2A);
+        String s2 = String.valueOf(letters.charAt(Math.abs(p) - 1));
+        g.text(font, s2, (int) (x - font.width(s2) / 2f), (int) y - 4, white ? 0xFF202020 : 0xFFF4F4F4, false);
+    }
+
     static final List<String> whNames = new ArrayList<>();
     static double whFinal = 0;
     static int whTick = -1;
@@ -1875,7 +2178,7 @@ public class DawnPay implements ClientModInitializer {
         others.remove(win);
         Collections.shuffle(others, RNG);
         whNames.add(win);
-        for (int i = 0; i < others.size() && whNames.size() < 14; i++) whNames.add(others.get(i));
+        for (int i = 0; i < others.size() && whNames.size() < 20; i++) whNames.add(others.get(i));
         Collections.shuffle(whNames, RNG);
         int wi = whNames.indexOf(win);
         double a = 2 * Math.PI / whNames.size();
@@ -1887,13 +2190,15 @@ public class DawnPay implements ClientModInitializer {
     static void drawRocket(GuiGraphicsExtractor g, float x, float y, int rgb, long t, boolean fire) {
         if (fire) for (int q = 0; q < 5; q++) {
             float fl = (float) Math.sin(t / 60.0 + q * 1.7) * 1.2f;
-            dot(g, x - 14 - q * 4f, y + fl, 3.4f - q * 0.55f, argb(0.95f - q * 0.15f, q < 2 ? 0xFFE060 : 0xFF7A20));
+            dot(g, x - 16 - q * 4f, y + fl, 3.8f - q * 0.6f, argb(0.95f - q * 0.15f, q < 2 ? 0xFFE060 : 0xFF7A20));
         }
-        g.fill((int) x - 12, (int) y - 8, (int) x - 5, (int) y - 3, 0xFF000000 | rgb);
-        g.fill((int) x - 12, (int) y + 3, (int) x - 5, (int) y + 8, 0xFF000000 | rgb);
-        rrect(g, (int) x - 12, (int) y - 4, 22, 8, 4, 0xFFE8E8F0);
-        dot(g, x + 10, y, 4f, 0xFF000000 | rgb);
-        dot(g, x + 2, y, 2.4f, 0xFF7FD6FF);
+        g.fill((int) x - 14, (int) y - 9, (int) x - 6, (int) y - 4, 0xFF000000 | rgb);
+        g.fill((int) x - 14, (int) y + 4, (int) x - 6, (int) y + 9, 0xFF000000 | rgb);
+        rrect(g, (int) x - 14, (int) y - 6, 28, 12, 6, 0xFFE8E8F0);
+        dot(g, x + 14, y, 4.5f, 0xFF000000 | rgb);
+        dot(g, x + 1, y, 6.4f, 0xFF3A4A66);
+        face(g, spriteName, x + 1, y, 9);
+        dot(g, x + 1, y - 2, 6.4f, 0x2A9FE8FF);
     }
 
     static void drawDuck(GuiGraphicsExtractor g, float x, float y0, int rgb, long t) {
@@ -1904,7 +2209,41 @@ public class DawnPay implements ClientModInitializer {
         dot(g, x + 8, y - 7, 4.6f, 0xFFFFD83A);
         ellipse(g, x + 13.5f, y - 6, 3.2f, 1.7f, 0xFFFF8A1E);
         g.fill((int) x + 9, (int) y - 9, (int) x + 11, (int) y - 7, 0xFF000000);
-        rrect(g, (int) x + 4, (int) y - 14, 9, 3, 1, 0xFF000000 | rgb);
+        face(g, spriteName, x + 3, y - 14, 9);
+    }
+
+    static void drawCar(GuiGraphicsExtractor g, float x, float y, int rgb, long t) {
+        rrect(g, (int) x - 13, (int) y - 3, 26, 9, 4, 0xFF000000 | rgb);
+        rrect(g, (int) x - 6, (int) y - 10, 14, 8, 3, 0xFF000000 | rgb);
+        rrect(g, (int) x - 5, (int) y - 9, 12, 7, 2, 0xFFBFE6FF);
+        face(g, spriteName, x + 1, y - 6, 7);
+        dot(g, x - 8, y + 6, 3.4f, 0xFF1A1A1A);
+        dot(g, x + 8, y + 6, 3.4f, 0xFF1A1A1A);
+        dot(g, x - 8, y + 6, 1.4f, 0xFFB0B0B0);
+        dot(g, x + 8, y + 6, 1.4f, 0xFFB0B0B0);
+        dot(g, x + 13, y + 1, 1.6f, 0xFFFFF0A0);
+        for (int q = 0; q < 3; q++) dot(g, x - 16 - q * 5, y + 5 - q, 2.2f - q * 0.5f, argb(0.35f, 0xCCCCCC));
+    }
+
+    static void drawSnail(GuiGraphicsExtractor g, float x, float y, int rgb, long t) {
+        ellipse(g, x + 2, y + 5, 14f, 3f, 0xFFB59A6A);
+        dot(g, x - 3, y - 2, 7.5f, 0xFF000000 | rgb);
+        dot(g, x - 3, y - 2, 4.8f, argb(0.45f, 0xFFFFFF));
+        dot(g, x - 3, y - 2, 2f, 0xFF000000 | rgb);
+        face(g, spriteName, x + 12, y - 2, 9);
+        g.fill((int) x + 10, (int) y - 11, (int) x + 11, (int) y - 7, 0xFFB59A6A);
+        g.fill((int) x + 14, (int) y - 11, (int) x + 15, (int) y - 7, 0xFFB59A6A);
+        dot(g, x - 12 - (float) Math.abs(Math.sin(t / 300.0)) * 2f, y + 5, 1.6f, argb(0.5f, 0xC8E8FF));
+    }
+
+    static void drawElytra(GuiGraphicsExtractor g, float x, float y0, int rgb, long t) {
+        float y = y0 + (float) Math.sin(t / 220.0 + x * 0.04) * 2f;
+        float fl = (float) Math.sin(t / 120.0) * 2.5f;
+        ellipse(g, x - 3, y - 6 + fl, 11f, 3.4f, 0xFF000000 | ((rgb & 0xFEFEFE) >> 1));
+        ellipse(g, x - 3, y + 6 - fl, 11f, 3.4f, 0xFF000000 | ((rgb & 0xFEFEFE) >> 1));
+        rrect(g, (int) x - 6, (int) y - 4, 12, 8, 3, 0xFF3A4A66);
+        face(g, spriteName, x + 3, y, 9);
+        for (int q = 0; q < 3; q++) dot(g, x - 16 - q * 5, y + (float) Math.sin(t / 90.0 + q) * 1.5f, 1.9f - q * 0.4f, argb(0.4f, 0xFFFFFF));
     }
 
     static void drawTug(GuiGraphicsExtractor g, Font font, int w, int h, long t, float k) {
@@ -1934,7 +2273,7 @@ public class DawnPay implements ClientModInitializer {
                 float fx = cx + dir * (W * (0.55f + 0.25f * q)) + pos * W * 0.55f;
                 int col = 0xFF000000 | hue((sd * 2 + q + idx * 0.37f) / 4f);
                 float fall = decided && !win ? 6f : 0f;
-                dot(g, fx - dir * 3f, cy - 17 + fall, 4f, 0xFFF2D6B3);
+                face(g, sd == 0 ? mt[0] : mt[1], fx - dir * 3f, cy - 17 + fall, 9);
                 g.fill((int) fx - 3 - (int) (dir * 2), (int) cy - 13 + (int) fall, (int) fx + 3 - (int) (dir * 2), (int) cy + 1, col);
                 g.fill((int) fx - 3, (int) cy + 1 + (int) fall, (int) fx - 1, (int) cy + 11, 0xFF2A2A3A);
                 g.fill((int) fx + 1, (int) cy + 1 + (int) fall, (int) fx + 3, (int) cy + 11, 0xFF2A2A3A);
@@ -1983,7 +2322,8 @@ public class DawnPay implements ClientModInitializer {
             pm.pushMatrix();
             pm.translate(cx, cy);
             pm.rotate((float) (th + (i + 0.5) * a));
-            g.text(font, trunc(whNames.get(i), 10), (int) (R * 0.3f), -4, 0xFFFFFFFF, true);
+            face(g, whNames.get(i), R * 0.3f + 4f, 0f, 8);
+            g.text(font, trunc(whNames.get(i), 8), (int) (R * 0.3f) + 11, -4, 0xFFFFFFFF, true);
             pm.popMatrix();
         }
         dot(g, cx, cy, R * 0.14f, 0xFFFFD34D);
@@ -2000,12 +2340,13 @@ public class DawnPay implements ClientModInitializer {
     static void drawElim(GuiGraphicsExtractor g, Font font, int w, int h, long t, float k, int kind) {
         int n = slotNames.size(), nv = brVictims.size();
         float cx0 = w / 2f;
-        String title = kind == 0 ? "BALLOON POP" : kind == 1 ? "METEOR RAIN" : "TNT BLAST";
-        bigText(g, font, title, cx0, h * 0.05f, fit(font, title, 3f, w * 0.8f), kind == 0 ? 0xFFFF7AC8 : kind == 1 ? 0xFFFFA24D : 0xFFFF5555);
+        String[] titles = {"BALLOON POP", "METEOR RAIN", "TNT BLAST", "CREEPER BLAST", "LAVA FLOOR"};
+        int[] tcol = {0xFFFF7AC8, 0xFFFFA24D, 0xFFFF5555, 0xFF6BE06B, 0xFFFF7A2A};
+        bigText(g, font, titles[kind], cx0, h * 0.05f, fit(font, titles[kind], 3f, w * 0.8f), tcol[kind]);
         int dead = 0;
         for (int i = 0; i < nv; i++) if (t >= brTime[i]) dead++;
         bigText(g, font, "Left: " + (n - dead), cx0, h * 0.12f, 1.8f, 0xFFFFFFFF);
-        int maxT = 24;
+        int maxT = 40;
         int stride = Math.max(1, (int) Math.ceil(nv / (double) (maxT - 1)));
         List<Integer> disp = new ArrayList<>();
         for (int i = 0; i < nv; i += stride) disp.add(i);
@@ -2014,6 +2355,7 @@ public class DawnPay implements ClientModInitializer {
         int cols = (int) Math.ceil(Math.sqrt(m * 1.8)), rows = (int) Math.ceil(m / (double) cols);
         float ax0 = w * 0.1f, ax1 = w * 0.9f, ay0 = h * 0.2f, ay1 = h * 0.78f;
         float cw = (ax1 - ax0) / cols, ch = (ay1 - ay0) / rows;
+        int fs = Math.max(6, (int) Math.min(Math.min(cw * 0.5f, ch * 0.5f), 16f));
         for (int j = 0; j < m; j++) {
             int vi = disp.get(j);
             String nm = vi < 0 ? slotWinner : brVictims.get(vi);
@@ -2025,22 +2367,26 @@ public class DawnPay implements ClientModInitializer {
             if (kind == 0) {
                 if (t < dt) {
                     float bob = (float) Math.sin(t / 400.0 + j) * 2f;
-                    float ry = Math.min(ch * 0.36f, 15f), rx = ry * 0.8f;
+                    float ry = Math.min(ch * 0.38f, 17f), rx = ry * 0.85f;
                     g.fill((int) x, (int) (y + bob + ry - 2), (int) x + 1, (int) (y + bob + ry + 6), 0x99FFFFFF);
                     ellipse(g, x, y + bob - 2, rx, ry, argb(k, rgb));
-                    dot(g, x - rx * 0.35f, y + bob - ry * 0.55f, Math.max(1f, rx * 0.22f), argb(0.55f * k, 0xFFFFFF));
+                    face(g, nm, x, y + bob - 3, Math.max(6, (int) (rx * 1.1f)));
+                    dot(g, x - rx * 0.5f, y + bob - ry * 0.6f, Math.max(1f, rx * 0.2f), argb(0.5f * k, 0xFFFFFF));
                     g.text(font, sn, (int) (x - font.width(sn) / 2f), (int) (y + bob + ry + 7), 0xFFFFFFFF, true);
                 } else if (age < 800) {
                     burst(g, x, y, age, 2000 + j, 42f, 14, 0);
                     float al = clamp01(1f - age / 450f);
                     if (al > 0.05f) g.text(font, "POP!", (int) (x - font.width("POP!") / 2f), (int) y - 4, argb(al, 0xFFFFFF), true);
                 }
-            } else if (kind == 1) {
-                int cardW = (int) (cw * 0.84f), cardH = (int) (ch * 0.6f);
+            } else if (kind == 1 || kind == 4) {
+                int cardW = (int) (cw * 0.86f), cardH = (int) (ch * 0.7f);
                 if (t < dt) {
-                    rrect(g, (int) (x - cardW / 2f), (int) (y - cardH / 2f), cardW, cardH, 5, argb(0.75f * k, 0x203050));
-                    g.text(font, sn, (int) (x - font.width(sn) / 2f), (int) y - 4, 0xFFFFFFFF, true);
-                    if (t > dt - 450) {
+                    float heat = kind == 4 ? clamp01((t - (dt - 1600)) / 1600f) : 0f;
+                    int base = kind == 4 ? 0xFF000000 | (((int) (0x30 + 0xB0 * heat) << 16) | ((int) (0x28 + 0x30 * heat) << 8) | 0x30) : argb(0.75f * k, 0x203050);
+                    rrect(g, (int) (x - cardW / 2f), (int) (y - cardH / 2f), cardW, cardH, 5, base);
+                    face(g, nm, x, y - 3, fs);
+                    g.text(font, sn, (int) (x - font.width(sn) / 2f), (int) (y + fs / 2f), 0xFFFFFFFF, true);
+                    if (kind == 1 && t > dt - 450) {
                         float q = clamp01((t - (dt - 450)) / 450f);
                         float mx = x + 90f * (1f - q), my = y - 140f * (1f - q);
                         for (int i = 6; i >= 1; i--) dot(g, mx + i * 7f, my - i * 11f, 5.5f - i * 0.7f, argb(0.6f - i * 0.08f, 0xFF8A30));
@@ -2048,7 +2394,9 @@ public class DawnPay implements ClientModInitializer {
                         dot(g, mx, my, 3.4f, 0xFFFFE080);
                     }
                 } else {
-                    ellipse(g, x, y + 2, cw * 0.3f, ch * 0.14f, argb(0.6f * k, 0x000000));
+                    if (kind == 4) {
+                        dot(g, x, y, Math.min(cw, ch) * 0.45f, argb(k * clamp01(1f - age / 2500f), 0xFF6A10));
+                    } else ellipse(g, x, y + 2, cw * 0.3f, ch * 0.14f, argb(0.6f * k, 0x000000));
                     if (age < 900) {
                         burst(g, x, y, age, 2000 + j, 58f, 18, 1);
                         float al = clamp01(1f - age / 500f);
@@ -2056,18 +2404,22 @@ public class DawnPay implements ClientModInitializer {
                     }
                 }
             } else {
-                int bw = (int) Math.min(cw * 0.6f, 26f), bh = (int) Math.min(ch * 0.55f, 20f);
+                int bw = (int) Math.min(cw * 0.6f, 28f), bh = (int) Math.min(ch * 0.5f, 22f);
+                int body = kind == 2 ? 0xFFC42B2B : 0xFF3FA040;
                 if (t < dt) {
                     float sx = t > dt - 900 ? (float) Math.sin(t / 25.0) * 1.2f : 0f;
-                    rrect(g, (int) (x - bw / 2f + sx), (int) (y - bh / 2f), bw, bh, 3, 0xFFC42B2B);
-                    g.fill((int) (x - bw / 2f + sx), (int) y - 2, (int) (x + bw / 2f + sx), (int) y + 2, 0xFFF4F4F4);
+                    float swell = kind == 3 && t > dt - 900 ? (t - (dt - 900)) / 900f * 3f : 0f;
+                    rrect(g, (int) (x - bw / 2f + sx - swell), (int) (y - bh / 2f - swell), bw + (int) (2 * swell), bh + (int) (2 * swell), 3, body);
+                    if (kind == 2) g.fill((int) (x - bw / 2f + sx), (int) y - 2, (int) (x + bw / 2f + sx), (int) y + 2, 0xFFF4F4F4);
+                    else { g.fill((int) (x - 4 + sx), (int) y - 1, (int) (x - 1 + sx), (int) y + 2, 0xFF103010); g.fill((int) (x + 1 + sx), (int) y - 1, (int) (x + 4 + sx), (int) y + 2, 0xFF103010); }
+                    face(g, nm, x + sx, y - bh / 2f - fs / 2f - 1f, fs);
                     if (t > dt - 900 && ((t - (dt - 900)) / 90) % 2 == 0) rrect(g, (int) (x - bw / 2f + sx), (int) (y - bh / 2f), bw, bh, 3, 0x99FFFFFF);
-                    g.text(font, sn, (int) (x - font.width(sn) / 2f), (int) (y - bh / 2f - 10), 0xFFFFFFFF, true);
+                    g.text(font, sn, (int) (x - font.width(sn) / 2f), (int) (y + bh / 2f + 2), 0xFFFFFFFF, true);
                 } else {
                     ellipse(g, x, y + 3, cw * 0.28f, ch * 0.13f, argb(0.6f * k, 0x000000));
                     if (age < 900) {
                         float pr = age / 900f;
-                        dot(g, x, y, 6f + pr * cw * 0.9f, argb((1f - pr) * 0.9f, 0xFF9020));
+                        dot(g, x, y, 6f + pr * cw * 0.9f, argb((1f - pr) * 0.9f, kind == 2 ? 0xFF9020 : 0x7AFF7A));
                         ring(g, x, y, 8f + pr * cw * 1.2f, 0xFFE060, 1f - pr);
                         burst(g, x, y, age, 2000 + j, 70f, 22, 1);
                     }
@@ -2075,7 +2427,6 @@ public class DawnPay implements ClientModInitializer {
             }
             if (vi < 0) {
                 float pulse = 0.5f + 0.5f * (float) Math.sin(t / 250.0);
-                if (kind != 0 && kind != 2) { }
                 ring(g, x, y, Math.min(cw, ch) * 0.55f, 0xFFD34D, 0.15f + 0.2f * pulse);
             }
         }
@@ -2084,7 +2435,7 @@ public class DawnPay implements ClientModInitializer {
             if (t < brTime[i]) continue;
             float al = clamp01(1f - (t - brTime[i] - 2500) / 800f);
             if (al > 0.05f) {
-                String ev = kind == 0 ? brKillers.get(i) + " popped " + brVictims.get(i) : kind == 1 ? "A meteor hit " + brVictims.get(i) : brVictims.get(i) + " blew up";
+                String ev = kind == 0 ? brKillers.get(i) + " popped " + brVictims.get(i) : kind == 1 ? "A meteor hit " + brVictims.get(i) : kind == 2 ? brVictims.get(i) + " blew up" : kind == 3 ? "A creeper got " + brVictims.get(i) : brVictims.get(i) + " fell into the lava";
                 g.text(font, ev, (int) ax0, (int) (ay1 + 12 + shownEv * 10), argb(al, 0xFFFFFF), true);
             }
             shownEv++;
@@ -2114,7 +2465,7 @@ public class DawnPay implements ClientModInitializer {
                 float px2 = fx, py2 = fy, rr = 8f;
                 if (vi == null) { px2 = fx + ((ax0 + ax1) / 2f - fx) * q; py2 = fy + (((ay0 + ay1) / 2f) - fy) * q; rr = 8f + 9f * q; }
                 dot(g, px2, py2, rr + 2f, argb(k, 0xFFFFFF));
-                dot(g, px2, py2, rr, argb(k, rgb));
+                face(g, nm, px2, py2, (int) (rr * 1.5f));
                 if (alive <= 18) g.text(font, nm, (int) (px2 - font.width(nm) / 2f), (int) (py2 - rr - 11), 0xFFFFFFFF, true);
             } else if (t - dt < 900) {
                 long age = t - dt;
@@ -2255,7 +2606,7 @@ public class DawnPay implements ClientModInitializer {
     static void drawGiveawayHud(GuiGraphicsExtractor g, Font font, int w, int h, long now) {
         List<String> names = new ArrayList<>(gwEntrants);
         int show = Math.min(8, names.size());
-        int bw = 150, bh = 42 + show * 10 + (twRun ? 11 : 0);
+        int bw = 150, bh = 42 + show * 12 + (twRun ? 11 : 0);
         int x = w - bw - 6, y = Math.max(40, h / 3);
         rrect(g, x - 1, y - 1, bw + 2, bh + 2, 8, 0x55FFD34D);
         rrect(g, x, y, bw, bh, 7, argb(0.6f, 0x000000));
@@ -2263,7 +2614,7 @@ public class DawnPay implements ClientModInitializer {
         g.text(font, trunc(gwPrize, 22), x + 8, y + 17, 0xFFFFFFFF, true);
         g.text(font, "Joined: " + names.size(), x + 8, y + 28, 0xFF9BFFB0, true);
         int yy = y + 40;
-        for (String nm : names.subList(names.size() - show, names.size())) { g.text(font, "- " + trunc(nm, 18), x + 8, yy, 0xFFE8E8E8, true); yy += 10; }
+        for (String nm : names.subList(names.size() - show, names.size())) { face(g, nm, x + 13, yy + 4, 10); g.text(font, trunc(nm, 16), x + 22, yy, 0xFFE8E8E8, true); yy += 12; }
         if (twRun) g.text(font, "Twitch: !join <name>", x + 8, yy + 1, 0xFFB38CFF, true);
     }
 
