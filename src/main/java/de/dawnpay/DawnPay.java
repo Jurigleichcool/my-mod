@@ -268,7 +268,7 @@ public class DawnPay implements ClientModInitializer {
         "Elytra gliders fly to the finish.",
         "Creepers hiss and blow up, one stays.",
         "Lava rises, the last name survives.",
-        "Real chess game between two entrants."};
+        "Chess tournament: half advance each round."};
     static final String[] RACE_TITLES = {"HORSE RACE", "BOAT RACE", "ROCKET RACE", "DUCK RACE", "CAR RACE", "SNAIL RACE", "ELYTRA RACE"};
     static boolean isElimMode(int m) { return m == 2 || (m >= 9 && m <= 11) || m == 15 || m == 16; }
     static boolean isRaceMode(int m) { return (m >= 3 && m <= 6) || (m >= 12 && m <= 14); }
@@ -2075,97 +2075,252 @@ public class DawnPay implements ClientModInitializer {
         return best;
     }
 
-    static void setupChess(List<String> names, String win) {
-        List<String> others = new ArrayList<>(names);
-        others.remove(win);
-        String opp = others.isEmpty() ? "Bot" : others.get(RNG.nextInt(others.size()));
-        chWinnerWhite = RNG.nextBoolean();
-        chWhite = chWinnerWhite ? win : opp; chBlack = chWinnerWhite ? opp : win;
-        int[] best = null; int bestN = 0; boolean bestMate = false;
-        for (int attempt = 0; attempt < 6; attempt++) {
+    static class ChGame { int[] mv = new int[0]; int n; boolean mate; }
+    static class ChRound {
+        List<String[]> matches = new ArrayList<>();   // {white, black, winner}
+        int shown, before, after, maxPl;
+        int[][] mv; int[] pl; boolean[] mate;
+        long start, dur, pace; boolean big;
+    }
+    static final List<ChRound> chRounds = new ArrayList<>();
+    static int chRoundSnd = -1;
+
+    static int[] chCheap(int[] b, List<int[]> legal) {
+        int[] best = null; double bs = -1;
+        for (int[] m : legal) {
+            double sc = RNG.nextDouble() * 0.5;
+            int v = b[m[1]];
+            if (v != 0) sc += CH_VAL[Math.abs(v)] * 2;
+            if (sc > bs) { bs = sc; best = m; }
+        }
+        return best;
+    }
+
+    static ChGame chSim(boolean winnerWhite, boolean big) {
+        ChGame best = null;
+        int cap = big ? 150 : 20;
+        int wside = winnerWhite ? 1 : -1;
+        for (int attempt = 0; attempt < 4; attempt++) {
             int[] b = chStart();
-            int[] mv = new int[300];
-            int n = 0; boolean mate = false, ok = false;
-            int side = 1;
-            while (n < 150) {
-                boolean winnerMoves = (side > 0) == chWinnerWhite;
+            int[] mv = new int[cap * 2 + 2];
+            int n = 0; boolean mate = false, ok = false; int side = 1;
+            while (n < cap) {
+                boolean wm = (side > 0) == winnerWhite;
                 List<int[]> legal = chLegal(b, side);
-                if (legal.isEmpty()) { mate = chInCheck(b, side); ok = mate && !winnerMoves; break; }
-                int[] m = winnerMoves ? chSmart(b, side) : legal.get(RNG.nextInt(legal.size()));
+                if (legal.isEmpty()) { mate = chInCheck(b, side); ok = mate && !wm; break; }
+                int[] m = wm ? (big ? chSmart(b, side) : chCheap(b, legal)) : legal.get(RNG.nextInt(legal.size()));
                 mv[n * 2] = m[0]; mv[n * 2 + 1] = m[1]; n++;
                 chApply(b, m[0], m[1]);
                 side = -side;
-                int wside = chWinnerWhite ? 1 : -1;
-                if (n >= 36 && chMat(b, wside) >= 6) { ok = true; break; }
+                if (big && n >= 36 && chMat(b, wside) >= 6) { ok = true; break; }
             }
-            if (n >= 150) ok = true;
-            best = mv; bestN = n; bestMate = mate && ok;
+            if (n >= cap && chMat(b, wside) >= (big ? 0 : 1)) ok = true;
+            best = new ChGame(); best.mv = mv; best.n = n; best.mate = mate && ok;
             if (ok) break;
         }
-        chMoves = best; chPlies = bestN; chMate = bestMate; chTick = -1;
-        chPace = Math.max(130, Math.min(380, 16000 / Math.max(1, chPlies)));
-        slotRoll = 1300 + chPlies * chPace + 1400;
+        return best;
+    }
+
+    static void setupChess(List<String> names, String win) {
+        chRounds.clear();
+        chRoundSnd = -1; chTick = -1;
+        List<String> cur = new ArrayList<>(names);
+        Collections.shuffle(cur, RNG);
+        cur.remove(win);
+        cur.add(0, win);
+        long acc = 0;
+        while (cur.size() > 1) {
+            ChRound R = new ChRound();
+            R.before = cur.size();
+            R.big = cur.size() == 2;
+            List<String> next = new ArrayList<>();
+            for (int i = 0; i + 1 < cur.size(); i += 2) {
+                String x = cur.get(i), y = cur.get(i + 1);
+                String wn = x.equals(win) ? x : y.equals(win) ? y : (RNG.nextBoolean() ? x : y);
+                boolean xWhite = RNG.nextBoolean();
+                R.matches.add(new String[]{xWhite ? x : y, xWhite ? y : x, wn});
+                next.add(wn);
+            }
+            if (cur.size() % 2 == 1) next.add(cur.get(cur.size() - 1));
+            R.after = next.size();
+            R.shown = R.big ? 1 : Math.min(8, R.matches.size());
+            R.mv = new int[R.shown][]; R.pl = new int[R.shown]; R.mate = new boolean[R.shown];
+            for (int i = 0; i < R.shown; i++) {
+                String[] m = R.matches.get(i);
+                ChGame gm = chSim(m[0].equals(m[2]), R.big);
+                R.mv[i] = gm.mv; R.pl[i] = gm.n; R.mate[i] = gm.mate;
+                R.maxPl = Math.max(R.maxPl, gm.n);
+            }
+            R.pace = R.big ? Math.max(130, Math.min(380, 16000 / Math.max(1, R.maxPl))) : 120;
+            R.start = acc;
+            R.dur = (R.big ? 1300 : 600) + R.maxPl * R.pace + (R.big ? 1400 : 1000);
+            acc += R.dur;
+            chRounds.add(R);
+            cur = next;
+        }
+        slotRoll = Math.max(1500, acc);
+    }
+
+    // ---- chess piece shapes (drawn from simple rounded parts so they look like real pieces)
+    static GuiGraphicsExtractor cg; static float cox, coy, csq, cex; static int ccol;
+
+    static void cr(float x0, float y0, float x1, float y1) {
+        int ax = (int) (cox + x0 * csq - cex), ay = (int) (coy + y0 * csq - cex);
+        int bx2 = (int) (cox + x1 * csq + cex), by2 = (int) (coy + y1 * csq + cex);
+        if (bx2 <= ax) bx2 = ax + 1;
+        if (by2 <= ay) by2 = ay + 1;
+        cg.fill(ax, ay, bx2, by2, ccol);
+    }
+    static void cd(float x, float y, float r) { dot(cg, cox + x * csq, coy + y * csq, Math.max(0.6f, r * csq + cex), ccol); }
+    static void ce(float x, float y, float rx, float ry) { ellipse(cg, cox + x * csq, coy + y * csq, Math.max(0.6f, rx * csq + cex), Math.max(0.6f, ry * csq + cex), ccol); }
+
+    static void chShape(int type) {
+        cr(0.22f, 0.80f, 0.78f, 0.90f); cr(0.30f, 0.73f, 0.70f, 0.80f);
+        switch (type) {
+            case 1:
+                cr(0.40f, 0.50f, 0.60f, 0.74f); cr(0.34f, 0.48f, 0.66f, 0.54f); cd(0.5f, 0.35f, 0.14f);
+                break;
+            case 2:
+                cr(0.34f, 0.40f, 0.70f, 0.76f); ce(0.46f, 0.32f, 0.20f, 0.13f); cr(0.18f, 0.34f, 0.40f, 0.46f); cr(0.52f, 0.14f, 0.62f, 0.26f); ce(0.64f, 0.42f, 0.10f, 0.18f);
+                break;
+            case 3:
+                ce(0.5f, 0.57f, 0.16f, 0.20f); cr(0.38f, 0.66f, 0.62f, 0.74f); cd(0.5f, 0.30f, 0.12f); cd(0.5f, 0.15f, 0.05f);
+                break;
+            case 4:
+                cr(0.32f, 0.38f, 0.68f, 0.74f); cr(0.26f, 0.28f, 0.74f, 0.38f);
+                cr(0.26f, 0.15f, 0.38f, 0.28f); cr(0.44f, 0.15f, 0.56f, 0.28f); cr(0.62f, 0.15f, 0.74f, 0.28f);
+                break;
+            case 5:
+                for (int i = 0; i < 6; i++) { float y1 = 0.74f - 0.07f * i, hw = 0.12f + 0.03f * i; cr(0.5f - hw, y1 - 0.07f, 0.5f + hw, y1); }
+                cr(0.28f, 0.28f, 0.72f, 0.36f);
+                cd(0.28f, 0.24f, 0.055f); cd(0.39f, 0.17f, 0.055f); cd(0.5f, 0.13f, 0.065f); cd(0.61f, 0.17f, 0.055f); cd(0.72f, 0.24f, 0.055f);
+                break;
+            default:
+                for (int i = 0; i < 6; i++) { float y1 = 0.74f - 0.06f * i, hw = 0.12f + 0.025f * i; cr(0.5f - hw, y1 - 0.06f, 0.5f + hw, y1); }
+                cr(0.32f, 0.28f, 0.68f, 0.38f);
+                cr(0.46f, 0.04f, 0.54f, 0.28f); cr(0.37f, 0.10f, 0.63f, 0.17f);
+        }
+    }
+
+    static void chPiece(GuiGraphicsExtractor g, int p, float x, float y, int sq) {
+        cg = g; cox = x - sq / 2f; coy = y - sq / 2f; csq = sq;
+        boolean white = p > 0;
+        int type = Math.abs(p);
+        if (sq >= 12) { cex = 1f; ccol = white ? 0xFF1A1A1A : 0xFFF0F0F0; chShape(type); }
+        cex = 0f; ccol = white ? 0xFFFFFFFF : 0xFF2A2A2A;
+        chShape(type);
+        if (type == 2) { ccol = white ? 0xFF303030 : 0xFFE8E8E8; cr(0.40f, 0.30f, 0.46f, 0.36f); }
+        if (type == 3) { ccol = white ? 0xFF404040 : 0xFFD0D0D0; cr(0.44f, 0.40f, 0.56f, 0.45f); }
+    }
+
+    static void drawChessBoard(GuiGraphicsExtractor g, int[] b, int bx, int by, int sq, int lastFrom, int lastTo, int movFrom, int movTo, float frac) {
+        for (int r = 0; r < 8; r++) for (int c = 0; c < 8; c++) g.fill(bx + c * sq, by + r * sq, bx + c * sq + sq, by + r * sq + sq, ((r + c) & 1) == 0 ? 0xFFE8D8B0 : 0xFFB58863);
+        if (lastFrom >= 0) {
+            g.fill(bx + lastFrom % 8 * sq, by + lastFrom / 8 * sq, bx + lastFrom % 8 * sq + sq, by + lastFrom / 8 * sq + sq, 0x66FFE040);
+            g.fill(bx + lastTo % 8 * sq, by + lastTo / 8 * sq, bx + lastTo % 8 * sq + sq, by + lastTo / 8 * sq + sq, 0x66FFE040);
+        }
+        for (int i = 0; i < 64; i++) {
+            if (b[i] == 0 || i == movFrom) continue;
+            chPiece(g, b[i], bx + i % 8 * sq + sq / 2f, by + i / 8 * sq + sq / 2f, sq);
+        }
+        if (movFrom >= 0) {
+            float fx = bx + movFrom % 8 * sq + sq / 2f, fy = by + movFrom / 8 * sq + sq / 2f;
+            float tx = bx + movTo % 8 * sq + sq / 2f, ty = by + movTo / 8 * sq + sq / 2f;
+            float e = frac * frac * (3f - 2f * frac);
+            chPiece(g, b[movFrom], fx + (tx - fx) * e, fy + (ty - fy) * e - (float) Math.sin(frac * Math.PI) * sq * 0.35f, sq);
+        }
     }
 
     static void drawChess(GuiGraphicsExtractor g, Font font, int w, int h, long t, float k) {
         float cx = w / 2f;
-        bigText(g, font, "CHESS DUEL", cx, h * 0.04f, fit(font, "CHESS DUEL", 3f, w * 0.8f), 0xFFFFD34D);
-        int sq = Math.max(10, (int) (Math.min(h * 0.62f, w * 0.5f) / 8f));
-        int bx = (w - sq * 8) / 2, by = (int) (h * 0.2f);
-        long mt = t - 1300;
-        int done = mt < 0 ? 0 : (int) Math.min(chPlies, mt / chPace);
-        float frac = (mt < 0 || done >= chPlies) ? 0f : (mt % chPace) / (float) chPace;
-        int[] b = chStart();
-        for (int i = 0; i < done; i++) chApply(b, chMoves[i * 2], chMoves[i * 2 + 1]);
-        if (done != chTick) { chTick = done; if (done > 0 && done <= chPlies) play(SimpleSoundInstance.forUI(SoundEvents.EXPERIENCE_ORB_PICKUP, 0.7f)); }
-        rrect(g, bx - 4, by - 4, sq * 8 + 8, sq * 8 + 8, 6, argb(k, 0x2A1A0E));
-        for (int r = 0; r < 8; r++) for (int c = 0; c < 8; c++) g.fill(bx + c * sq, by + r * sq, bx + c * sq + sq, by + r * sq + sq, ((r + c) & 1) == 0 ? 0xFFE8D8B0 : 0xFFB58863);
-        if (done > 0) {
-            int lf = chMoves[(done - 1) * 2], lt = chMoves[(done - 1) * 2 + 1];
-            g.fill(bx + lf % 8 * sq, by + lf / 8 * sq, bx + lf % 8 * sq + sq, by + lf / 8 * sq + sq, 0x66FFE040);
-            g.fill(bx + lt % 8 * sq, by + lt / 8 * sq, bx + lt % 8 * sq + sq, by + lt / 8 * sq + sq, 0x66FFE040);
+        bigText(g, font, "CHESS TOURNAMENT", cx, h * 0.03f, fit(font, "CHESS TOURNAMENT", 2.4f, w * 0.8f), 0xFFFFD34D);
+        if (chRounds.isEmpty()) return;
+        int ri = 0;
+        for (int i = 0; i < chRounds.size(); i++) if (t >= chRounds.get(i).start) ri = i;
+        ChRound R = chRounds.get(ri);
+        long tt = t - R.start;
+        if (ri != chRoundSnd) { chRoundSnd = ri; play(SimpleSoundInstance.forUI(SoundEvents.EXPERIENCE_ORB_PICKUP, 1.2f)); }
+        long intro = R.big ? 1300 : 600;
+        long mt = tt - intro;
+        boolean allDone = mt >= R.maxPl * R.pace;
+        int left = allDone ? R.after : R.before;
+        String rn = R.big ? "FINAL" : (R.before == 4 || R.before == 3) ? "SEMI-FINALS" : R.before <= 8 ? "QUARTER-FINALS" : "ROUND OF " + R.before;
+        String sub = rn + "   -   " + left + " player" + (left == 1 ? "" : "s") + " left";
+        bigText(g, font, sub, cx, h * 0.115f, fit(font, sub, 1.5f, w * 0.9f), 0xFFFFFFFF);
+        if (R.big) {
+            String[] m = R.matches.get(0);
+            int sq = Math.max(10, (int) (Math.min(h * 0.62f, w * 0.5f) / 8f));
+            int bx = (w - sq * 8) / 2, by = (int) (h * 0.2f);
+            int pl = R.pl[0];
+            int done = mt < 0 ? 0 : (int) Math.min(pl, mt / R.pace);
+            float frac = (mt < 0 || done >= pl) ? 0f : (mt % R.pace) / (float) R.pace;
+            int[] b = chStart();
+            for (int i = 0; i < done; i++) chApply(b, R.mv[0][i * 2], R.mv[0][i * 2 + 1]);
+            if (done != chTick) { chTick = done; if (done > 0) play(SimpleSoundInstance.forUI(SoundEvents.EXPERIENCE_ORB_PICKUP, 0.7f)); }
+            rrect(g, bx - 4, by - 4, sq * 8 + 8, sq * 8 + 8, 6, argb(k, 0x2A1A0E));
+            int lf = done > 0 ? R.mv[0][(done - 1) * 2] : -1, lt = done > 0 ? R.mv[0][(done - 1) * 2 + 1] : -1;
+            int mf = -1, mto = -1;
+            if (done < pl && mt >= 0) { mf = R.mv[0][done * 2]; mto = R.mv[0][done * 2 + 1]; }
+            drawChessBoard(g, b, bx, by, sq, lf, lt, mf, mto, frac);
+            boolean whiteToMove = done % 2 == 0;
+            boolean over = mt >= 0 && done >= pl;
+            for (int s2 = 0; s2 < 2; s2++) {
+                float px = s2 == 0 ? bx - 38f : bx + sq * 8 + 38f;
+                boolean turn = !over && (s2 == 0) == whiteToMove;
+                boolean winnerSide = m[2].equals(m[s2]);
+                rrect(g, (int) px - 32, by, 64, 58, 7, argb(0.55f * k, turn ? 0x3A3A10 : 0x101820));
+                face(g, m[s2], px, by + 18, 24);
+                String sn = trunc(m[s2], 10);
+                g.text(font, sn, (int) (px - font.width(sn) / 2f), by + 34, over && winnerSide ? 0xFFFFD34D : 0xFFFFFFFF, true);
+                String side2 = s2 == 0 ? "White" : "Black";
+                g.text(font, side2, (int) (px - font.width(side2) / 2f), by + 45, turn ? 0xFFFFD34D : 0xFFA0A0A0, true);
+            }
+            String loser = m[2].equals(m[0]) ? m[1] : m[0];
+            String st = over ? (R.mate[0] ? "CHECKMATE!" : loser + " resigns") : "Move " + (done + 1);
+            bigText(g, font, st, cx, by + sq * 8 + 12f, fit(font, st, over ? 2.2f : 1.4f, w * 0.7f), over ? 0xFFFF6A6A : 0xFFFFFFFF);
+            return;
         }
-        int movFrom = -1, movTo = -1;
-        if (done < chPlies && mt >= 0) { movFrom = chMoves[done * 2]; movTo = chMoves[done * 2 + 1]; }
-        String letters = "PNBRQK";
-        float r0 = sq * 0.42f;
-        for (int i = 0; i < 64; i++) {
-            int p = b[i];
-            if (p == 0 || i == movFrom) continue;
-            float px = bx + i % 8 * sq + sq / 2f, py = by + i / 8 * sq + sq / 2f;
-            drawChessPiece(g, font, p, px, py, r0, letters);
+        int D = R.shown;
+        float ax0 = w * 0.03f, ax1 = w * 0.97f, ay0 = h * 0.2f, ay1 = h * 0.9f;
+        int bestCols = 1, bestSq = 0;
+        for (int cols = 1; cols <= D; cols++) {
+            int rows = (D + cols - 1) / cols;
+            int sqq = (int) Math.min(((ax1 - ax0) / cols - 6) / 8f, ((ay1 - ay0) / rows - 22) / 8f);
+            if (sqq > bestSq) { bestSq = sqq; bestCols = cols; }
         }
-        if (movFrom >= 0) {
-            float fx = bx + movFrom % 8 * sq + sq / 2f, fy = by + movFrom / 8 * sq + sq / 2f;
-            float tx2 = bx + movTo % 8 * sq + sq / 2f, ty2 = by + movTo / 8 * sq + sq / 2f;
-            float e = frac * frac * (3f - 2f * frac);
-            drawChessPiece(g, font, b[movFrom], fx + (tx2 - fx) * e, fy + (ty2 - fy) * e - (float) Math.sin(frac * Math.PI) * sq * 0.3f, r0, letters);
+        int sq = Math.max(4, bestSq), cols = bestCols, rows = (D + cols - 1) / cols;
+        float cellW = (ax1 - ax0) / cols, cellH = (ay1 - ay0) / rows;
+        for (int i = 0; i < D; i++) {
+            String[] m = R.matches.get(i);
+            float ccx = ax0 + cellW * (i % cols + 0.5f);
+            float top = ay0 + cellH * (i / cols) + (cellH - (sq * 8 + 20)) / 2f;
+            int bx = (int) (ccx - sq * 4), by = (int) (top + 18);
+            int pl = R.pl[i];
+            int done = mt < 0 ? 0 : (int) Math.min(pl, mt / R.pace);
+            float frac = (mt < 0 || done >= pl) ? 0f : (mt % R.pace) / (float) R.pace;
+            int[] b = chStart();
+            for (int q = 0; q < done; q++) chApply(b, R.mv[i][q * 2], R.mv[i][q * 2 + 1]);
+            int lf = done > 0 ? R.mv[i][(done - 1) * 2] : -1, lt = done > 0 ? R.mv[i][(done - 1) * 2 + 1] : -1;
+            int mf = -1, mto = -1;
+            if (done < pl && mt >= 0) { mf = R.mv[i][done * 2]; mto = R.mv[i][done * 2 + 1]; }
+            boolean fin = mt >= 0 && done >= pl;
+            int nch = Math.max(3, (sq * 4 - 12) / 6);
+            String n0 = trunc(m[0], nch), n1 = trunc(m[1], nch);
+            face(g, m[0], bx + 4, top + 7, 8);
+            g.text(font, n0, bx + 10, (int) top + 3, fin ? (m[0].equals(m[2]) ? 0xFFFFD34D : 0xFF808080) : 0xFFFFFFFF, true);
+            face(g, m[1], bx + sq * 8 - 4, top + 7, 8);
+            g.text(font, n1, bx + sq * 8 - 10 - font.width(n1), (int) top + 3, fin ? (m[1].equals(m[2]) ? 0xFFFFD34D : 0xFF808080) : 0xFFFFFFFF, true);
+            drawChessBoard(g, b, bx, by, sq, lf, lt, mf, mto, frac);
+            if (fin) {
+                int gold = 0xFFFFD34D;
+                g.fill(bx - 1, by - 1, bx + sq * 8 + 1, by, gold); g.fill(bx - 1, by + sq * 8, bx + sq * 8 + 1, by + sq * 8 + 1, gold);
+                g.fill(bx - 1, by - 1, bx, by + sq * 8 + 1, gold); g.fill(bx + sq * 8, by - 1, bx + sq * 8 + 1, by + sq * 8 + 1, gold);
+            }
         }
-        boolean whiteToMove = done % 2 == 0;
-        boolean over = mt >= 0 && done >= chPlies;
-        String[] nm = {chWhite, chBlack};
-        for (int s2 = 0; s2 < 2; s2++) {
-            float px = s2 == 0 ? bx - 38f : bx + sq * 8 + 38f;
-            boolean turn = !over && (s2 == 0) == whiteToMove;
-            boolean winnerSide = (s2 == 0) == chWinnerWhite;
-            rrect(g, (int) px - 32, by, 64, 58, 7, argb(0.55f * k, turn ? 0x3A3A10 : 0x101820));
-            face(g, nm[s2], px, by + 18, 24);
-            String sn = trunc(nm[s2], 10);
-            g.text(font, sn, (int) (px - font.width(sn) / 2f), by + 34, over && winnerSide ? 0xFFFFD34D : 0xFFFFFFFF, true);
-            String side2 = s2 == 0 ? "White" : "Black";
-            g.text(font, side2, (int) (px - font.width(side2) / 2f), by + 45, turn ? 0xFFFFD34D : 0xFFA0A0A0, true);
+        if (R.matches.size() > D) {
+            String more = "+ " + (R.matches.size() - D) + " more games";
+            g.text(font, more, (int) (cx - font.width(more) / 2f), (int) (h * 0.93f), 0xFFB0B0B0, true);
         }
-        String st = over ? (chMate ? "CHECKMATE!" : (chWinnerWhite ? chBlack : chWhite) + " resigns") : "Move " + (done + 1);
-        bigText(g, font, st, cx, by + sq * 8 + 12f, fit(font, st, over ? 2.2f : 1.4f, w * 0.7f), over ? 0xFFFF6A6A : 0xFFFFFFFF);
-    }
-
-    static void drawChessPiece(GuiGraphicsExtractor g, Font font, int p, float x, float y, float r, String letters) {
-        boolean white = p > 0;
-        dot(g, x, y + 1f, r + 1.5f, argb(0.35f, 0x000000));
-        dot(g, x, y, r + 1f, white ? 0xFF202020 : 0xFFE0E0E0);
-        dot(g, x, y, r, white ? 0xFFF4F4F4 : 0xFF2A2A2A);
-        String s2 = String.valueOf(letters.charAt(Math.abs(p) - 1));
-        g.text(font, s2, (int) (x - font.width(s2) / 2f), (int) y - 4, white ? 0xFF202020 : 0xFFF4F4F4, false);
     }
 
     static final List<String> whNames = new ArrayList<>();
